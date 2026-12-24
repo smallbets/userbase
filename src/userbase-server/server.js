@@ -65,7 +65,7 @@ async function start(express, app, userbaseConfig = {}) {
       })
     }
 
-    const wss = new WebSocket.Server({ noServer: true })
+    const wss = new WebSocket.Server({ noServer: true, perMessageDeflate: false })
 
     const server = httpsServer || httpServer
     server.on('upgrade', (req, socket, head) => {
@@ -130,7 +130,7 @@ async function start(express, app, userbaseConfig = {}) {
 
             logChildObject.requestId = requestId
             logChildObject.action = action
-            logger.child(logChildObject).info('Received WebSocket request')
+            logger.child(logChildObject).debug('Received WebSocket request')
 
             if (action === 'SignOut') {
               response = await userController.signOut(params.sessionId)
@@ -471,14 +471,18 @@ async function start(express, app, userbaseConfig = {}) {
               route: action
             })
 
-            logger
-              .child({
-                ...logChildObject,
-                statusCode: response.status,
-                size: responseMsg.length,
-                responseTime: Date.now() - start,
-              })
-              .info('Sent response over WebSocket')
+            const responseLogger = logger.child({
+              ...logChildObject,
+              statusCode: response.status,
+              size: responseMsg.length,
+              responseTime: Date.now() - start,
+            })
+
+            if (response.status === statusCodes['Success']) {
+              responseLogger.debug('Sent response over WebSocket')
+            } else {
+              responseLogger.info('Sent response over WebSocket')
+            }
 
             ws.send(responseMsg)
 
@@ -608,25 +612,28 @@ async function start(express, app, userbaseConfig = {}) {
       }
     })
 
+    const PING_MSG = JSON.stringify({ route: 'Ping' })
+
     setInterval(function ping() {
       wss.clients.forEach(ws => {
         if (ws.isAlive === false) return ws.terminate()
 
         ws.isAlive = false
-        ws.send(JSON.stringify({ route: 'Ping' }))
+        ws.send(PING_MSG)
       })
     }, 30000)
 
     // browsers will cache setting to use https for all future requests to server
     app.use(function (req, res, next) {
-      res.setHeader('Strict-Transport-Security', `max-age: ${HSTS_MAX_AGE}; includeSubDomains; preload`)
+      res.setHeader('Strict-Transport-Security', `max-age=${HSTS_MAX_AGE}; includeSubDomains; preload`)
       next()
     })
 
-    app.use(expressLogger({ logger }))
     app.get('/ping', function (req, res) {
       res.send('Healthy')
     })
+
+    app.use(expressLogger({ logger }))
 
     // Userbase user API
     const v1Api = express.Router()
