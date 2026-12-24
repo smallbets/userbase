@@ -369,9 +369,11 @@ const deleteAppFromAppsTable = async (app) => {
         ':appId': app['app-id']
       }
     }).promise()
+    cache.invalidateApp(app['app-id'])
   } catch (e) {
     // if a new app with the same app name was created, safe to continue without deleting it
     if (e.name !== 'ConditionalCheckFailedException') throw e
+    cache.invalidateApp(app['app-id'])
   }
 }
 
@@ -384,6 +386,7 @@ const purgeDomain = async (domain) => {
       domain: domain.domain
     }
   }).promise()
+  cache.invalidateDomainWhitelist(domain['app-id'])
 }
 
 const purgeDomainWhitelist = async (app) => {
@@ -404,6 +407,7 @@ const purgeDomainWhitelist = async (app) => {
   const ddbQuery = (params) => ddbClient.query(params).promise()
   const action = (domains) => Promise.all(domains.map(domain => purgeDomain(domain)))
   await ddbWhileLoop(params, ddbQuery, action)
+  cache.invalidateDomainWhitelist(app['app-id'])
 }
 
 const purgeAppUsers = async (app, _admin) => {
@@ -539,6 +543,7 @@ const purgeAdmin = async (admin) => {
       'admin-id': admin['admin-id']
     }
   }).promise()
+  cache.invalidateAdmin(admin['admin-id'])
 
   logger.child({ timeToPurge: Date.now() - start, ...logChildObject }).info('Finished purging admin')
 }
