@@ -6,9 +6,9 @@ import responseBuilder from './responseBuilder'
 import connections from './ws'
 import logger from './logger'
 import appController from './app'
-import dbController from './db'
 import userController from './user'
 import peers from './peers'
+import cache from './cache'
 import {
   lastEvaluatedKeyToNextPageToken,
   nextPageTokenToLastEvaluatedKey,
@@ -16,8 +16,25 @@ import {
   stringToArrayBuffer,
   arrayBufferToString,
   bufferToUint16Array,
+  wait,
 } from './utils'
 import crypto from './crypto'
+
+const DDB_BATCH_GET_MAX_ITEMS = 100
+const DDB_BATCH_GET_MAX_RETRIES = 5
+const DDB_BATCH_GET_BASE_DELAY_MS = 25
+
+const DATABASE_METADATA_PROJECTION = {
+  ProjectionExpression: '#dbId, #ownerId, #ownerFingerprint, #dbName, #plaintextDbKey',
+  ExpressionAttributeNames: {
+    '#dbId': 'database-id',
+    '#ownerId': 'owner-id',
+    '#ownerFingerprint': 'owner-fingerprint',
+    '#dbName': 'database-name',
+    '#plaintextDbKey': 'plaintext-db-key',
+  },
+}
+exports.DATABASE_METADATA_PROJECTION = DATABASE_METADATA_PROJECTION
 
 const UUID_STRING_LENGTH = 36
 
@@ -59,7 +76,7 @@ const _buildUserDatabaseParams = (userId, dbNameHash, dbId, encryptedDbKey, read
 
 const createDatabase = async function (userId, dbNameHash, dbId, encryptedDbName, encryptedDbKey, attribution, plaintextDbKey, fingerprint) {
   try {
-    const user = await userController.getUserByUserId(userId)
+    const user = await userController.getUserMetadataByUserId(userId)
     if (!user || user['deleted']) throw new Error('UserNotFound')
 
     const database = {
@@ -92,6 +109,9 @@ const createDatabase = async function (userId, dbNameHash, dbId, encryptedDbName
 
     const ddbClient = connection.ddbClient()
     await ddbClient.transactWrite(params).promise()
+
+    cache.invalidateDatabase(dbId)
+    cache.invalidateUserDatabase(userId, dbId)
 
     return { ...database, ...userDatabaseParams.Item }
   } catch (e) {
@@ -127,7 +147,115 @@ const findDatabaseByDatabaseId = async function (dbId) {
 }
 exports.findDatabaseByDatabaseId = findDatabaseByDatabaseId
 
+const getDatabaseMetadataById = async function (dbId) {
+  const cached = cache.databaseMetadataById.get(dbId)
+  if (cached !== undefined) return cached
+
+  const ver = cache.databaseMetadataById.getVersion()
+  const databaseParams = {
+    TableName: setup.databaseTableName,
+    Key: {
+      'database-id': dbId
+    },
+    ProjectionExpression: DATABASE_METADATA_PROJECTION.ProjectionExpression,
+    ExpressionAttributeNames: DATABASE_METADATA_PROJECTION.ExpressionAttributeNames,
+  }
+
+  const ddbClient = connection.ddbClient()
+  const dbResponse = await ddbClient.get(databaseParams).promise()
+
+  if (!dbResponse || !dbResponse.Item) return null
+  cache.databaseMetadataById.setIfUnchanged(dbId, dbResponse.Item, ver)
+  return dbResponse.Item
+}
+exports.getDatabaseMetadataById = getDatabaseMetadataById
+
+const _batchGetDatabaseMetadataChunk = async function (chunkIds) {
+  const ddbClient = connection.ddbClient()
+  const tableName = setup.databaseTableName
+  const items = []
+
+  let requestItems = {
+    [tableName]: {
+      Keys: chunkIds.map(id => ({ 'database-id': id })),
+      ProjectionExpression: DATABASE_METADATA_PROJECTION.ProjectionExpression,
+      ExpressionAttributeNames: DATABASE_METADATA_PROJECTION.ExpressionAttributeNames,
+    }
+  }
+
+  for (let attempt = 0; attempt <= DDB_BATCH_GET_MAX_RETRIES; attempt++) {
+    const response = await ddbClient.batchGet({ RequestItems: requestItems }).promise()
+
+    const returnedItems = response && response.Responses && response.Responses[tableName]
+    if (returnedItems && returnedItems.length > 0) {
+      items.push(...returnedItems)
+    }
+
+    const unprocessed = response && response.UnprocessedKeys && response.UnprocessedKeys[tableName]
+    if (!unprocessed || !unprocessed.Keys || unprocessed.Keys.length === 0) {
+      return items
+    }
+
+    if (attempt === DDB_BATCH_GET_MAX_RETRIES) {
+      throw new Error(`Failed to batchGet all database metadata keys after ${DDB_BATCH_GET_MAX_RETRIES} retries`)
+    }
+
+    requestItems = {
+      [tableName]: unprocessed,
+    }
+    await wait(DDB_BATCH_GET_BASE_DELAY_MS * Math.pow(2, attempt))
+  }
+
+  return items
+}
+
+const batchGetDatabaseMetadataByIds = async function (dbIds) {
+  const results = {}
+  const missedIds = []
+  const seen = new Set()
+
+  for (let i = 0; i < dbIds.length; i++) {
+    const dbId = dbIds[i]
+    if (!dbId || seen.has(dbId)) continue
+    seen.add(dbId)
+
+    const cached = cache.databaseMetadataById.get(dbId)
+    if (cached !== undefined) {
+      results[dbId] = cached
+    } else {
+      missedIds.push(dbId)
+    }
+  }
+
+  if (missedIds.length === 0) return results
+
+  const ver = cache.databaseMetadataById.getVersion()
+  const chunkPromises = []
+  for (let i = 0; i < missedIds.length; i += DDB_BATCH_GET_MAX_ITEMS) {
+    chunkPromises.push(_batchGetDatabaseMetadataChunk(missedIds.slice(i, i + DDB_BATCH_GET_MAX_ITEMS)))
+  }
+
+  const chunks = await Promise.all(chunkPromises)
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkItems = chunks[i]
+    for (let j = 0; j < chunkItems.length; j++) {
+      const db = chunkItems[j]
+      const id = db['database-id']
+      results[id] = db
+      cache.databaseMetadataById.setIfUnchanged(id, db, ver)
+    }
+  }
+
+  return results
+}
+exports.batchGetDatabaseMetadataByIds = batchGetDatabaseMetadataByIds
+
 const _getUserDatabase = async function (userId, dbNameHash) {
+  const cachedByUser = cache.userDatabasesByUserId.get(userId)
+  if (cachedByUser !== undefined) {
+    return cachedByUser.byDbNameHash.get(dbNameHash) || null
+  }
+
   const userDatabaseParams = {
     TableName: setup.userDatabaseTableName,
     Key: {
@@ -143,6 +271,16 @@ const _getUserDatabase = async function (userId, dbNameHash) {
 }
 
 const _getUserDatabaseByUserIdAndDatabaseId = async function (userId, databaseId) {
+  const cachedByUser = cache.userDatabasesByUserId.get(userId)
+  if (cachedByUser !== undefined) {
+    return cachedByUser.byDbId.get(databaseId) || null
+  }
+
+  const cachedByDb = cache.userDatabasesByDbId.get(databaseId)
+  if (cachedByDb !== undefined) {
+    return cachedByDb.byUserId.get(userId) || null
+  }
+
   const params = {
     TableName: setup.userDatabaseTableName,
     IndexName: setup.userDatabaseIdIndex,
@@ -221,6 +359,7 @@ exports.openDatabase = async function (logChildObject, user, app, admin, connect
       if (e.data === 'Database already exists' || e.data === 'Database already creating') {
         // User must have made a concurrent request to open db with same name for the first time.
         // Can safely reattempt to get the database
+        cache.invalidateUserDatabase(userId)
         database = await getDatabase(userId, dbNameHash)
       }
       else return responseBuilder.errorResponse(e.status, e.data)
@@ -290,7 +429,7 @@ exports.openDatabaseByDatabaseId = async function (logChildObject, userAtSignIn,
     const [db, userDb, user] = await Promise.all([
       findDatabaseByDatabaseId(databaseId),
       _getUserDatabaseByUserIdAndDatabaseId(userId, databaseId),
-      userController.getUserByUserId(userId),
+      userController.getUserMetadataByUserId(userId),
     ])
 
     if (!db || !user || (!userDb && !validationMessage)) throw { status: statusCodes['Not Found'], error: 'Database not found' }
@@ -354,6 +493,14 @@ exports.openDatabaseByDatabaseId = async function (logChildObject, userAtSignIn,
 }
 
 const _queryUserDatabases = async (userId, nextPageToken) => {
+  if (!nextPageToken) {
+    const cached = cache.userDatabasesByUserId.get(userId)
+    if (cached !== undefined) {
+      return { Items: cached.items.slice() }
+    }
+  }
+
+  const ver = !nextPageToken ? cache.userDatabasesByUserId.getVersion() : null
   const userDatabasesParams = {
     TableName: setup.userDatabaseTableName,
     KeyConditionExpression: '#userId = :userId',
@@ -372,11 +519,17 @@ const _queryUserDatabases = async (userId, nextPageToken) => {
   const ddbClient = connection.ddbClient()
   const userDbsResponse = await ddbClient.query(userDatabasesParams).promise()
 
+  if (!nextPageToken && userDbsResponse && !userDbsResponse.LastEvaluatedKey) {
+    const items = userDbsResponse.Items || []
+    cache.userDatabasesByUserId.setIfUnchanged(userId, cache.buildUserDatabasesByUserEntry(items), ver)
+  }
+
   return userDbsResponse
 }
 
 const _getFinalResultForGetDatabases = (databases, userId, userDbs, owners, user, senders) => {
   return databases.map((db, i) => {
+    if (!db) return null
     const isOwner = db['owner-id'] === userId
     const userDb = userDbs[i]
 
@@ -438,27 +591,62 @@ const _getUserDbsForGetDatabases = async (userId, nextPageToken, databaseId, dbN
   return userDbsResponse
 }
 
+const _getUsersMetadataMap = async (userIds) => {
+  const uniqueIds = []
+  const seen = new Set()
+  for (let i = 0; i < userIds.length; i++) {
+    const id = userIds[i]
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      uniqueIds.push(id)
+    }
+  }
+
+  const users = await Promise.all(uniqueIds.map(id => userController.getUserMetadataByUserId(id)))
+  const usersById = {}
+  for (let i = 0; i < uniqueIds.length; i++) {
+    if (users[i]) usersById[uniqueIds[i]] = users[i]
+  }
+  return usersById
+}
+
 exports.getDatabases = async function (logChildObject, userId, nextPageToken, databaseId, dbNameHash) {
   try {
     const [userDbsResponse, user] = await Promise.all([
       _getUserDbsForGetDatabases(userId, nextPageToken, databaseId, dbNameHash),
-      userController.getUserByUserId(userId),
+      userController.getUserMetadataByUserId(userId),
     ])
     const userDbs = userDbsResponse.Items
 
-    const [databases, senders] = await Promise.all([
-      Promise.all(userDbs.map(userDb => findDatabaseByDatabaseId(userDb['database-id']))),
-      Promise.all(userDbs.map(userDb => userDb['sender-id'] && userController.getUserByUserId(userDb['sender-id'])))
+    const dbIds = userDbs.map(userDb => userDb['database-id'])
+    const senderIds = userDbs.map(userDb => userDb['sender-id'])
+
+    const [databasesById, sendersById] = await Promise.all([
+      batchGetDatabaseMetadataByIds(dbIds),
+      _getUsersMetadataMap(senderIds),
     ])
 
-    // used to make sure not returning databases with deleted owner
-    const owners = await Promise.all(databases.map(db => {
-      if (db['owner-id'] === userId) return user
+    const databases = userDbs.map(userDb => databasesById[userDb['database-id']] || null)
+    const senders = userDbs.map(userDb => (userDb['sender-id'] ? sendersById[userDb['sender-id']] : undefined))
 
-      // if already found it when searching for senders, no need to query for it again
-      const owner = senders.find((sender) => sender && sender['user-id'] === db['owner-id'])
-      return owner || userController.getUserByUserId(db['owner-id'])
-    }))
+    // used to make sure not returning databases with deleted owner
+    const missingOwnerIds = []
+    for (let i = 0; i < databases.length; i++) {
+      const db = databases[i]
+      if (!db) continue
+      const ownerId = db['owner-id']
+      if (ownerId !== userId && !sendersById[ownerId]) {
+        missingOwnerIds.push(ownerId)
+      }
+    }
+    const extraOwnersById = missingOwnerIds.length > 0 ? await _getUsersMetadataMap(missingOwnerIds) : {}
+
+    const owners = databases.map(db => {
+      if (!db) return null
+      const ownerId = db['owner-id']
+      if (ownerId === userId) return user
+      return sendersById[ownerId] || extraOwnersById[ownerId] || null
+    })
 
     const finalResult = {
       databases: _getFinalResultForGetDatabases(databases, userId, userDbs, owners, user, senders).filter(finalDb => finalDb !== null),
@@ -473,6 +661,40 @@ exports.getDatabases = async function (logChildObject, userId, nextPageToken, da
       'Failed to get databases'
     )
   }
+}
+
+const _getAllUserDatabasesForDb = async function (dbId) {
+  const cached = cache.userDatabasesByDbId.get(dbId)
+  if (cached !== undefined) {
+    return { complete: true, items: cached.items.slice() }
+  }
+
+  const ver = cache.userDatabasesByDbId.getVersion()
+  const params = {
+    TableName: setup.userDatabaseTableName,
+    IndexName: setup.userDatabaseIdIndex,
+    KeyConditionExpression: '#dbId = :dbId',
+    ExpressionAttributeNames: {
+      '#dbId': 'database-id',
+    },
+    ExpressionAttributeValues: {
+      ':dbId': dbId,
+    },
+  }
+
+  const ddbClient = connection.ddbClient()
+  const response = await ddbClient.query(params).promise()
+
+  if (response && response.LastEvaluatedKey) {
+    return { complete: false }
+  }
+
+  const items = (response && response.Items) || []
+  if (items.length > 0) {
+    cache.userDatabasesByDbId.setIfUnchanged(dbId, cache.buildUserDatabasesByDbEntry(items), ver)
+  }
+
+  return { complete: true, items }
 }
 
 const _queryOtherUserDatabases = async function (dbId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId) {
@@ -522,25 +744,6 @@ const _queryOtherUserDatabases = async function (dbId, userId, nextPageTokenLess
   }
 }
 
-const _getOtherDatabaseUsers = async function (dbId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId) {
-  const otherDatabaseUsersQueryResult = await _queryOtherUserDatabases(dbId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId)
-  const { otherUserDatabases } = otherDatabaseUsersQueryResult
-
-  const userQueries = []
-  for (const otherUserDb of otherUserDatabases) {
-    const otherUserId = otherUserDb['user-id']
-    userQueries.push(userController.getUserByUserId(otherUserId))
-  }
-  const otherDatabaseUsers = await Promise.all(userQueries)
-
-  return {
-    otherDatabaseUsers,
-    otherUserDatabases,
-    nextPageTokenLessThanUserId: otherDatabaseUsersQueryResult.nextPageTokenLessThanUserId,
-    nextPageTokenMoreThanUserId: otherDatabaseUsersQueryResult.nextPageTokenMoreThanUserId,
-  }
-}
-
 exports.getDatabaseUsers = async function (logChildObject, userId, databaseId, databaseNameHash,
   nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId
 ) {
@@ -548,18 +751,70 @@ exports.getDatabaseUsers = async function (logChildObject, userId, databaseId, d
     logChildObject.databaseId = databaseId
     logChildObject.databaseNameHash = databaseNameHash
 
-    const [userDatabase, database] = await Promise.all([
-      _getUserDatabase(userId, databaseNameHash),
-      findDatabaseByDatabaseId(databaseId)
-    ])
+    let userDatabase
+    let database
+    let otherUserDatabases
+    let resultNextPageTokenLessThan
+    let resultNextPageTokenMoreThan
 
-    if (!userDatabase || !database || userDatabase['database-id'] !== databaseId) throw {
-      status: statusCodes['Not Found'],
-      error: { message: 'Database not found' }
+    if (!nextPageTokenLessThanUserId && !nextPageTokenMoreThanUserId) {
+      const [allUserDbsResult, db] = await Promise.all([
+        _getAllUserDatabasesForDb(databaseId),
+        getDatabaseMetadataById(databaseId),
+      ])
+      database = db
+
+      if (allUserDbsResult.complete) {
+        otherUserDatabases = []
+        for (let i = 0; i < allUserDbsResult.items.length; i++) {
+          const item = allUserDbsResult.items[i]
+          if (item['user-id'] === userId) {
+            if (item['database-name-hash'] === databaseNameHash) {
+              userDatabase = item
+            }
+          } else {
+            otherUserDatabases.push(item)
+          }
+        }
+
+        if (!userDatabase || !database || userDatabase['database-id'] !== databaseId) throw {
+          status: statusCodes['Not Found'],
+          error: { message: 'Database not found' }
+        }
+      } else {
+        userDatabase = await _getUserDatabase(userId, databaseNameHash)
+        if (!userDatabase || !database || userDatabase['database-id'] !== databaseId) throw {
+          status: statusCodes['Not Found'],
+          error: { message: 'Database not found' }
+        }
+
+        const otherResult = await _queryOtherUserDatabases(databaseId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId)
+        otherUserDatabases = otherResult.otherUserDatabases
+        resultNextPageTokenLessThan = otherResult.nextPageTokenLessThanUserId
+        resultNextPageTokenMoreThan = otherResult.nextPageTokenMoreThanUserId
+      }
+    } else {
+      const [userDb, db] = await Promise.all([
+        _getUserDatabase(userId, databaseNameHash),
+        getDatabaseMetadataById(databaseId),
+      ])
+      userDatabase = userDb
+      database = db
+
+      if (!userDatabase || !database || userDatabase['database-id'] !== databaseId) throw {
+        status: statusCodes['Not Found'],
+        error: { message: 'Database not found' }
+      }
+
+      const otherResult = await _queryOtherUserDatabases(databaseId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId)
+      otherUserDatabases = otherResult.otherUserDatabases
+      resultNextPageTokenLessThan = otherResult.nextPageTokenLessThanUserId
+      resultNextPageTokenMoreThan = otherResult.nextPageTokenMoreThanUserId
     }
 
-    const otherDatabaseUsersResult = await _getOtherDatabaseUsers(databaseId, userId, nextPageTokenLessThanUserId, nextPageTokenMoreThanUserId)
-    const { otherDatabaseUsers, otherUserDatabases } = otherDatabaseUsersResult
+    const otherDatabaseUsers = await Promise.all(
+      otherUserDatabases.map(otherUserDb => userController.getUserMetadataByUserId(otherUserDb['user-id']))
+    )
 
     const usersByUserId = {}
     otherDatabaseUsers.forEach(user => {
@@ -606,8 +861,8 @@ exports.getDatabaseUsers = async function (logChildObject, userId, databaseId, d
           }
         }
       }).filter(user => user !== null),
-      nextPageTokenLessThanUserId: otherDatabaseUsersResult.nextPageTokenLessThanUserId,
-      nextPageTokenMoreThanUserId: otherDatabaseUsersResult.nextPageTokenMoreThanUserId,
+      nextPageTokenLessThanUserId: resultNextPageTokenLessThan,
+      nextPageTokenMoreThanUserId: resultNextPageTokenMoreThan,
     }
 
     return responseBuilder.successResponse(finalResult)
@@ -680,7 +935,7 @@ const _getUsersForWriteAccess = function (users, appId, userPromises, userPromis
   for (const u of users) {
     const username = u.username.toLowerCase()
     if (typeof userPromiseIndexes[username] !== 'number') {
-      userPromiseIndexes[username] = userPromises.push(userController.getUser(appId, username)) - 1
+      userPromiseIndexes[username] = userPromises.push(userController.getUserMetadataByUsername(appId, username)) - 1
     }
   }
 }
@@ -761,13 +1016,13 @@ const putTransaction = async function (transaction, userId, appId, connectionId,
   const shareTokenReadWritePermissions = connections.getShareTokenReadWritePermissionsFromConnection(userId, connectionId, databaseId)
 
   // can be determined now, but not needed until later
-  const userPromise = userController.getUserByUserId(userId)
+  const userPromise = userController.getUserMetadataByUserId(userId)
 
   // incrementeSeqNo is only thing that needs to be done here, but making requests async to keep the
   // time for successful putTransaction low
   const [userDb, db] = await Promise.all([
     !shareTokenReadWritePermissions && _getUserDatabaseByUserIdAndDatabaseId(userId, databaseId),
-    shareTokenReadWritePermissions && findDatabaseByDatabaseId(databaseId),
+    shareTokenReadWritePermissions && getDatabaseMetadataById(databaseId),
     _setUsersForWriteAccess(transaction, appId),
     _incrementSeqNo(transaction, databaseId)
   ])
@@ -1296,9 +1551,9 @@ exports.getChunk = async function (logChildObject, userId, connectionId, databas
 
 const _validateShareDatabase = async function (sender, dbId, dbNameHash, recipientUsername, readOnly, revoke) {
   const [database, senderUserDb, recipient] = await Promise.all([
-    findDatabaseByDatabaseId(dbId),
+    getDatabaseMetadataById(dbId),
     _getUserDatabase(sender['user-id'], dbNameHash),
-    userController.getUser(sender['app-id'], recipientUsername)
+    userController.getUserMetadataByUsername(sender['app-id'], recipientUsername)
   ])
 
   if (!database || !senderUserDb || senderUserDb['database-id'] !== dbId) throw {
@@ -1332,7 +1587,7 @@ const _validateShareDatabase = async function (sender, dbId, dbNameHash, recipie
 
 const _validateShareDatabaseToken = async function (sender, dbId, dbNameHash) {
   const [database, senderUserDb] = await Promise.all([
-    findDatabaseByDatabaseId(dbId),
+    getDatabaseMetadataById(dbId),
     _getUserDatabase(sender['user-id'], dbNameHash),
   ])
 
@@ -1411,6 +1666,7 @@ exports.shareDatabase = async function (logChildObject, sender, dbId, dbNameHash
     try {
       const ddbClient = connection.ddbClient()
       await ddbClient.put(recipientUserDbParams).promise()
+      cache.invalidateUserDatabase(recipient['user-id'], database['database-id'])
     } catch (e) {
       if (e.name === 'ConditionalCheckFailedException') throw {
         status: statusCodes['Conflict'],
@@ -1591,11 +1847,20 @@ exports.saveDatabase = async function (logChildObject, user, dbNameHash, encrypt
       ExpressionAttributeValues: {
         ':encryptedDbKey': encryptedDbKey,
         ':receivedSignature': receivedSignature,
-      }
+      },
+      ReturnValues: 'ALL_NEW',
     }
 
     const ddbClient = connection.ddbClient()
-    await ddbClient.update(params).promise()
+    const updateResult = await ddbClient.update(params).promise()
+
+    const databaseId = updateResult && updateResult.Attributes && updateResult.Attributes['database-id']
+    if (databaseId) {
+      cache.invalidateUserDatabase(user['user-id'], databaseId)
+    } else {
+      cache.invalidateUserDatabase(user['user-id'])
+      cache.userDatabasesByDbId.clear()
+    }
 
     return responseBuilder.successResponse('Success!')
   } catch (e) {
@@ -1632,6 +1897,7 @@ exports.modifyDatabasePermissions = async function (logChildObject, sender, dbId
       if (recipientUserDb) {
         const ddbClient = connection.ddbClient()
         await ddbClient.delete(params).promise()
+        cache.invalidateUserDatabase(recipientUserDb['user-id'], senderUserDb['database-id'])
       }
 
     } else {
@@ -1681,6 +1947,7 @@ exports.modifyDatabasePermissions = async function (logChildObject, sender, dbId
       if (params.UpdateExpression) {
         const ddbClient = connection.ddbClient()
         await ddbClient.update(params).promise()
+        cache.invalidateUserDatabase(recipientUserDb['user-id'], senderUserDb['database-id'])
       }
     }
 
@@ -1718,8 +1985,12 @@ const _getUsersForDbQuery = async function (databaseId, lastEvaluatedKey) {
     TableName: setup.userDatabaseTableName,
     IndexName: setup.userDatabaseIdIndex,
     KeyConditionExpression: '#dbId = :dbId',
+    ProjectionExpression: '#userId, #readOnly, #resharingAllowed',
     ExpressionAttributeNames: {
       '#dbId': 'database-id',
+      '#userId': 'user-id',
+      '#readOnly': 'read-only',
+      '#resharingAllowed': 'resharing-allowed',
     },
     ExpressionAttributeValues: {
       ':dbId': databaseId,
@@ -1766,7 +2037,7 @@ exports.listUsersForDatabaseWithPagination = async function (req, res) {
     _validateDatabaseId(databaseId)
 
     // get database stuff
-    const db = await dbController.findDatabaseByDatabaseId(databaseId)
+    const db = await getDatabaseMetadataById(databaseId)
     if (!db) throw {
       status: statusCodes['Not Found'],
       error: { message: 'Database not found.' }
@@ -1774,7 +2045,7 @@ exports.listUsersForDatabaseWithPagination = async function (req, res) {
     const ownerId = db['owner-id']
 
     // get user stuff from db owner
-    const owner = await userController.getUserByUserId(ownerId)
+    const owner = await userController.getUserMetadataByUserId(ownerId)
     if (!owner || owner.deleted) throw {
       status: statusCodes['Not Found'],
       error: { message: 'Database not found.' }

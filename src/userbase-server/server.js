@@ -17,6 +17,7 @@ import statusCodes from './statusCodes'
 import responseBuilder from './responseBuilder'
 import { trimReq, truncateSessionId, wait, clientCanReadAndWriteBundleChunks } from './utils'
 import stripe from './stripe'
+import cache from './cache'
 
 const adminPanelDir = '/admin-panel/dist'
 
@@ -755,6 +756,12 @@ async function start(express, app, userbaseConfig = {}) {
         logger
           .child(logChildObject)
           .info('Received internal notification to update user')
+
+        cache.invalidateUser({
+          userId: updatedUser.userId,
+          appId: updatedUser.appId,
+          username: updatedUser.username,
+        })
 
         connections.pushUpdatedUser(updatedUser)
       } catch (e) {
