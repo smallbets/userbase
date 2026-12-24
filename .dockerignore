@@ -1,0 +1,15 @@
+.git
+.github
+node_modules
+*/node_modules
+**/node_modules
+npm_build
+cypress
+test
+deploy/cfn
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+.DS_Store

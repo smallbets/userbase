@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: userbase-self-hosted
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /ping
+    disk:
+      name: userbase-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: USERBASE_SELF_HOSTED
+        value: "1"
+      - key: USERBASE_STORAGE_BACKEND
+        value: "sqlite"
+      - key: USERBASE_SQLITE_PATH
+        value: "/data/userbase.db"
+      # Set USERBASE_IMPORT_URL and USERBASE_IMPORT_SHA256 in the Render dashboard
+      # if migrating from v1.userbase.com.

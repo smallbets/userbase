@@ -1,0 +1,45 @@
+services:
+  userbase:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      USERBASE_SELF_HOSTED: "1"
+      USERBASE_STORAGE_BACKEND: "sqlite"
+      USERBASE_SQLITE_PATH: "/data/userbase.db"
+      # Optional: bootstrap your first admin non-interactively
+      # USERBASE_ADMIN_EMAIL: "admin@example.com"
+      # USERBASE_ADMIN_PASSWORD: "change-me-strong-password"
+      # Optional: first-boot migration import from v1.userbase.com
+      # USERBASE_IMPORT_URL: "https://..."
+      # USERBASE_IMPORT_SHA256: ""
+      # Optional: password-reset email via SMTP or Resend
+      # EMAIL_DOMAIN: "yourdomain.com"
+      # SMTP_URL: "smtps://user:pass@smtp.example.com:465"
+      # RESEND_API_KEY: "re_..."
+    volumes:
+      - userbase_data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - userbase
+    environment:
+      USERBASE_DOMAIN: "${USERBASE_DOMAIN:-localhost}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  userbase_data:
+  caddy_data:
+  caddy_config:
