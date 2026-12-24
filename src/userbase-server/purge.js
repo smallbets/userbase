@@ -1,6 +1,7 @@
 import logger from './logger'
 import setup from './setup'
 import connection from './connection'
+import selfHostedConfig from './selfHostedConfig'
 import connections from './ws'
 import dbController from './db'
 import userController from './user'
@@ -237,6 +238,7 @@ const purgeTransactions = async (userDb) => {
 }
 
 const _deleteConnectedStripeCustomer = async (customerId, stripeAccount, useTestClient) => {
+  if (selfHostedConfig.isSelfHosted() && !stripe.isStripeConfigured()) return
   if (customerId && stripeAccount) {
     try {
       await stripe.getClient(useTestClient).customers.del(customerId, { stripeAccount })
@@ -517,6 +519,7 @@ const purgeApps = async (admin) => {
 }
 
 const _deleteStripeCustomer = async (customerId) => {
+  if (selfHostedConfig.isSelfHosted() && !stripe.isStripeConfigured()) return
   if (customerId) {
     try {
       await stripe.getClient().customers.del(customerId)

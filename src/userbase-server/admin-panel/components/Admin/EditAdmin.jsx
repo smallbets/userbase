@@ -39,6 +39,11 @@ export default class EditAdmin extends Component {
       loadingCancelStoragePlan: false,
       loadingResumeStoragePlan: false,
       loadingDisconnectStripeAccount: false,
+      loadingBackup: false,
+      loadingExport: false,
+      loadingFreezeExport: false,
+      loadingUnfreeze: false,
+      exportSha256: '',
       errorLoading: '',
       errorUpdatingAdmin: '',
       errorChangingPassword: '',
@@ -53,6 +58,8 @@ export default class EditAdmin extends Component {
       errorCancelingStoragePlan: false,
       errorResumingStoragePlan: false,
       errorDisconnectingStripeAccount: false,
+      errorBackup: '',
+      errorExport: '',
     }
 
     this.handleUpgradeAtLoad = this.handleUpgradeAtLoad.bind(this)
@@ -72,6 +79,10 @@ export default class EditAdmin extends Component {
     this.handleResumeStoragePlan = this.handleResumeStoragePlan.bind(this)
     this.handleUpdatePaymentMethod = this.handleUpdatePaymentMethod.bind(this)
     this.handleDisconnectStripeAccount = this.handleDisconnectStripeAccount.bind(this)
+    this.handleDownloadBackup = this.handleDownloadBackup.bind(this)
+    this.handleExportSelfHosted = this.handleExportSelfHosted.bind(this)
+    this.handleFreezeAndExport = this.handleFreezeAndExport.bind(this)
+    this.handleUnfreezeWrites = this.handleUnfreezeWrites.bind(this)
     this.handleClearErrors = this.handleClearErrors.bind(this)
 
     this.domNodeRef = createRef()
@@ -491,8 +502,64 @@ export default class EditAdmin extends Component {
     }
   }
 
+  async handleDownloadBackup(event) {
+    event.preventDefault()
+    this.handleClearErrors({ loadingBackup: true, errorBackup: '' })
+    try {
+      await adminLogic.downloadBackup()
+      if (this._isMounted) this.setState({ loadingBackup: false })
+    } catch (e) {
+      if (this._isMounted) this.setState({ loadingBackup: false, errorBackup: e.message })
+    }
+  }
+
+  async handleExportSelfHosted(event) {
+    event.preventDefault()
+    this.handleClearErrors({ loadingExport: true, errorExport: '', exportSha256: '' })
+    try {
+      const result = await adminLogic.exportSelfHosted({ freeze: false })
+      if (this._isMounted) {
+        this.setState({ loadingExport: false, exportSha256: (result && result.sha256) || '' })
+      }
+    } catch (e) {
+      if (this._isMounted) this.setState({ loadingExport: false, errorExport: e.message })
+    }
+  }
+
+  async handleFreezeAndExport(event) {
+    event.preventDefault()
+    if (!window.confirm('Freeze all writes for your apps and download a final consistent self-hosted export? You can unfreeze writes at any time.')) {
+      return
+    }
+    this.handleClearErrors({ loadingFreezeExport: true, errorExport: '', exportSha256: '' })
+    try {
+      const result = await adminLogic.exportSelfHosted({ freeze: true })
+      this.props.handleUpdateAccount({ exportFrozen: true, exportFrozenAt: new Date().toISOString() })
+      if (this._isMounted) {
+        this.setState({ loadingFreezeExport: false, exportSha256: (result && result.sha256) || '' })
+      }
+    } catch (e) {
+      if (this._isMounted) this.setState({ loadingFreezeExport: false, errorExport: e.message })
+    }
+  }
+
+  async handleUnfreezeWrites(event) {
+    event.preventDefault()
+    this.handleClearErrors({ loadingUnfreeze: true, errorExport: '' })
+    try {
+      await adminLogic.unfreezeWrites()
+      this.props.handleUpdateAccount({ exportFrozen: false, exportFrozenAt: undefined })
+      if (this._isMounted) this.setState({ loadingUnfreeze: false })
+    } catch (e) {
+      if (this._isMounted) this.setState({ loadingUnfreeze: false, errorExport: e.message })
+    }
+  }
+
   render() {
-    const { admin } = this.props
+    const { admin, serverConfig } = this.props
+    const isSelfHosted = Boolean((serverConfig && serverConfig.selfHosted) || admin.selfHosted)
+    const backupEnabled = Boolean(serverConfig && serverConfig.backupEnabled)
+    const exportEnabled = Boolean(serverConfig && serverConfig.exportEnabled)
     const {
       paymentStatus,
       cancelSaasSubscriptionAt,
@@ -500,6 +567,7 @@ export default class EditAdmin extends Component {
       storageSubscriptionStatus,
       cancelStorageSubscriptionAt,
       altPaymentStatus,
+      exportFrozen,
     } = admin
     const {
       fullName,
@@ -522,6 +590,11 @@ export default class EditAdmin extends Component {
       loadingUpdatePaymentMethod,
       loadingDisconnectStripeAccount,
       loadingResumeSubscription,
+      loadingBackup,
+      loadingExport,
+      loadingFreezeExport,
+      loadingUnfreeze,
+      exportSha256,
       errorUpdatingAdmin,
       errorChangingPassword,
       errorDeletingAdmin,
@@ -535,6 +608,8 @@ export default class EditAdmin extends Component {
       errorUpdatingPaymentMethod,
       errorDisconnectingStripeAccount,
       errorResumingSubscription,
+      errorBackup,
+      errorExport,
       loading,
       errorLoading,
     } = this.state
@@ -550,7 +625,9 @@ export default class EditAdmin extends Component {
           : errorLoading
             ? <UnknownError noMarginTop />
             : <div ref={this.domNodeRef}>
-              {(paymentStatus === 'active' || paymentStatus === 'past_due') && !cancelSaasSubscriptionAt
+              {!isSelfHosted && (
+                <div>
+                  {(paymentStatus === 'active' || paymentStatus === 'past_due') && !cancelSaasSubscriptionAt
                 ?
                 <div>
                   <div className='flex-0 text-lg sm:text-xl text-left mb-4'>Userbase Subscription</div>
@@ -661,6 +738,88 @@ export default class EditAdmin extends Component {
                   {errorResumingStoragePlan && <UnknownError action='resuming the storage plan' />}
 
                   <hr className='border border-t-0 border-gray-400 mt-8 mb-4' />
+                </div>
+              }
+                </div>
+              )}
+
+              {backupEnabled &&
+                <div>
+                  <div className='flex-0 text-lg sm:text-xl text-left mb-1'>Consistent Backup</div>
+                  <p className='text-left font-normal mb-4'>Download an online, WAL-safe consistent snapshot of your self-hosted SQLite database (gzipped).</p>
+
+                  <input
+                    className='btn w-64 text-center'
+                    type='button'
+                    value={loadingBackup ? 'Creating Backup...' : 'Download Consistent Backup'}
+                    disabled={loadingBackup}
+                    onClick={this.handleDownloadBackup}
+                  />
+
+                  {errorBackup && (
+                    errorBackup === 'Unknown Error'
+                      ? <UnknownError action='downloading your backup' />
+                      : <div className='error'>{errorBackup}</div>
+                  )}
+
+                  <hr className='border border-t-0 border-gray-400 mt-8 mb-6' />
+                </div>
+              }
+
+              {exportEnabled &&
+                <div>
+                  <div className='flex-0 text-lg sm:text-xl text-left mb-1'>Export for Self-Hosting</div>
+                  <p className='text-left font-normal mb-4'>Export all of your apps, users, encrypted databases, files, and active sessions into a single SQLite file (<code>userbase.db.gz</code>) for self-hosting.</p>
+
+                  {exportFrozen &&
+                    <div className='text-left mb-4 text-orange-600 font-normal'>
+                      Writes are currently frozen for migration export. Unfreeze writes if you want to resume traffic on this server.
+                    </div>
+                  }
+
+                  <div className='text-center'>
+                    <input
+                      className='btn w-64 text-center'
+                      type='button'
+                      value={loadingExport ? 'Exporting...' : 'Export for Self-Hosting'}
+                      disabled={loadingExport || loadingFreezeExport || loadingUnfreeze}
+                      onClick={this.handleExportSelfHosted}
+                    />
+                    <div className='mt-3'>
+                      <input
+                        className='btn w-64 text-center'
+                        type='button'
+                        value={loadingFreezeExport ? 'Freezing & Exporting...' : 'Freeze Writes & Final Export'}
+                        disabled={loadingExport || loadingFreezeExport || loadingUnfreeze}
+                        onClick={this.handleFreezeAndExport}
+                      />
+                    </div>
+                    {exportFrozen &&
+                      <div className='mt-3'>
+                        <input
+                          className='btn w-64 text-center'
+                          type='button'
+                          value={loadingUnfreeze ? 'Unfreezing...' : 'Unfreeze Writes'}
+                          disabled={loadingExport || loadingFreezeExport || loadingUnfreeze}
+                          onClick={this.handleUnfreezeWrites}
+                        />
+                      </div>
+                    }
+                  </div>
+
+                  {exportSha256 &&
+                    <div className='text-left font-mono text-xs mt-4 break-all'>
+                      Export SHA-256: {exportSha256}
+                    </div>
+                  }
+
+                  {errorExport && (
+                    errorExport === 'Unknown Error'
+                      ? <UnknownError action='exporting your account' />
+                      : <div className='error'>{errorExport}</div>
+                  )}
+
+                  <hr className='border border-t-0 border-gray-400 mt-8 mb-6' />
                 </div>
               }
 
@@ -900,7 +1059,7 @@ export default class EditAdmin extends Component {
 
               <div className='flex-0 text-lg sm:text-xl text-left mb-4 text-red-600'>Danger Zone</div>
 
-              {(paymentStatus === 'active' || paymentStatus === 'past_due') && !cancelSaasSubscriptionAt &&
+              {!isSelfHosted && (paymentStatus === 'active' || paymentStatus === 'past_due') && !cancelSaasSubscriptionAt &&
                 <div>
                   <div className='flex-0 text-base sm:text-lg text-left mb-1'>Cancel Subscription</div>
                   <p className='text-left font-normal'>By canceling your subscription, your account will become limited to {FREE_PLAN_USERS_LIMIT} users, and no new sign ups will succeed once that limit is reached.</p>
@@ -921,7 +1080,7 @@ export default class EditAdmin extends Component {
                 </div>
               }
 
-              {storageSubscriptionStatus && storageSubscriptionStatus !== 'canceled' && !cancelStorageSubscriptionAt &&
+              {!isSelfHosted && storageSubscriptionStatus && storageSubscriptionStatus !== 'canceled' && !cancelStorageSubscriptionAt &&
                 <div>
                   <div className='flex-0 text-base sm:text-lg text-left mb-1'>Cancel Storage Plan</div>
                   <p className='text-left font-normal'>By canceling your storage plan, you will be limited to 1 GB of storage.</p>
@@ -990,6 +1149,7 @@ export default class EditAdmin extends Component {
 EditAdmin.propTypes = {
   handleUpdateAccount: func,
   admin: object,
+  serverConfig: object,
   upgrade: bool,
   enablePayments: bool,
   enableStoragePlan100Gb: bool,

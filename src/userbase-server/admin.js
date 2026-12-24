@@ -1,3 +1,7 @@
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import zlib from 'zlib'
 import uuidv4 from 'uuid/v4'
 import crypto from './crypto'
 import connection from './connection'
@@ -9,6 +13,10 @@ import userController from './user'
 import { validateEmail, trimReq, getTtl } from './utils'
 import stripe from './stripe'
 import cache from './cache'
+import selfHostedConfig from './selfHostedConfig'
+import emailService from './email'
+import sqlite from './sqlite'
+import exporter from './exporter'
 
 // source: https://github.com/OWASP/CheatSheetSeries/blob/master/cheatsheets/Session_Management_Cheat_Sheet.md#session-id-length
 const ACCEPTABLE_RANDOM_BYTES_FOR_SAFE_SESSION_ID = 16
@@ -151,7 +159,49 @@ async function createAdmin(email, password, fullName, adminId = uuidv4(), receiv
 }
 exports.createAdmin = createAdmin
 
+const hasAnyActiveAdmin = async () => {
+  const ddbClient = connection.ddbClient()
+  let exclusiveStartKey
+  do {
+    const params = {
+      TableName: setup.adminTableName,
+      FilterExpression: 'attribute_not_exists(deleted)',
+      Limit: 25,
+    }
+    if (exclusiveStartKey) {
+      params.ExclusiveStartKey = exclusiveStartKey
+    }
+    const res = await ddbClient.scan(params).promise()
+    if (res && Array.isArray(res.Items) && res.Items.length > 0) {
+      return true
+    }
+    exclusiveStartKey = res && res.LastEvaluatedKey
+  } while (exclusiveStartKey)
+  return false
+}
+
+const canCreateAdmin = async () => {
+  if (!selfHostedConfig.isSelfHosted()) return true
+  if (selfHostedConfig.isAdminSignupExplicitlyAllowed()) return true
+  return !(await hasAnyActiveAdmin())
+}
+exports.canCreateAdmin = canCreateAdmin
+
 exports.createAdminController = async function (req, res) {
+  try {
+    const allowed = await canCreateAdmin()
+    if (!allowed) {
+      return res
+        .status(statusCodes['Forbidden'])
+        .send('Admin signup is disabled in self-hosted mode. Sign in with an existing admin account or set USERBASE_ALLOW_ADMIN_SIGNUP=1.')
+    }
+  } catch (e) {
+    logger.error(`Failed to check admin signup policy with ${e}`)
+    return res
+      .status(statusCodes['Internal Server Error'])
+      .send('Failed to create admin')
+  }
+
   const email = req.body.email
   const password = req.body.password
   const fullName = req.body.fullName
@@ -247,6 +297,7 @@ const _validateAdminPassword = async (password, admin) => {
 }
 
 const _getSizeAllowed = (admin) => {
+  if (selfHostedConfig.isSelfHosted()) return null
   return (admin['stripe-saas-subscription-status'] === 'active' && !admin['stripe-cancel-saas-subscription-at'] &&
     admin['stripe-storage-subscription-status'] === 'active' && !admin['stripe-cancel-storage-subscription-at'])
     ? null // No enforced limit for now
@@ -265,6 +316,9 @@ const _buildAdminResult = (admin) => {
     altPaymentStatus: admin['alt-saas-subscription-status'],
     size: admin['size'],
     sizeAllowed: _getSizeAllowed(admin),
+    exportFrozen: Boolean(admin['export-frozen']),
+    exportFrozenAt: admin['export-frozen-at'],
+    selfHosted: selfHostedConfig.isSelfHosted(),
   }
 }
 
@@ -477,7 +531,7 @@ exports.permanentDelete = async function (admin) {
   logger.child(logChildObject).info('Permanent deleting admin')
 
   // delete from Stripe before DDB delete to maintain reference
-  if (stripeCustomerId) {
+  if (stripeCustomerId && (!selfHostedConfig.isSelfHosted() || stripe.isStripeConfigured())) {
     try {
       await stripe.getClient().customers.del(stripeCustomerId)
     } catch (e) {
@@ -594,6 +648,9 @@ exports.forgotPassword = async function (req, res) {
 
     return res.end()
   } catch (e) {
+    if (e && e.status && e.data) {
+      return res.status(e.status).send(e.data)
+    }
     logger.error(`Failed to forget password for admin '${email}' with ${e}`)
     return res.status(statusCodes['Internal Server Error']).send('Failed to forget password')
   }
@@ -704,7 +761,7 @@ exports.updateAdmin = async function (req, res) {
       // Stripe Checkout allows for customers to change their email at the point of checkout anyway
       await Promise.all([
         _updateAdminIncludingEmailUpdate(admin, adminId, email, fullName),
-        stripeCustomerId && updateStripeCustomer()
+        stripeCustomerId && (!selfHostedConfig.isSelfHosted() || stripe.isStripeConfigured()) && updateStripeCustomer()
       ])
     } else {
       if (!fullName) return res.status(statusCodes['Bad Request']).send('Missing required items')
@@ -1527,6 +1584,8 @@ exports.getAdminAccount = async function (req, res) {
 }
 
 const saasSubscriptionActive = (admin) => {
+  if (selfHostedConfig.isSelfHosted()) return true
+
   const saasStatus = admin['stripe-saas-subscription-status']
   const cancelSaasAt = admin['stripe-cancel-saas-subscription-at']
   const altSaasStatus = admin['alt-saas-subscription-status']
@@ -1534,3 +1593,217 @@ const saasSubscriptionActive = (admin) => {
   return (saasStatus === 'active' && !cancelSaasAt) || altSaasStatus === 'active'
 }
 exports.saasSubscriptionActive = saasSubscriptionActive
+
+exports.getConfig = async function (req, res) {
+  try {
+    const selfHosted = selfHostedConfig.isSelfHosted()
+    const isSqlite = selfHostedConfig.isSqliteBackend()
+    const allowAdminSignup = await canCreateAdmin()
+    return res.send({
+      selfHosted,
+      storageBackend: isSqlite ? 'sqlite' : 'aws',
+      allowAdminSignup,
+      exportEnabled: selfHostedConfig.isSelfHostedExportEnabled(),
+      backupEnabled: selfHosted && isSqlite,
+      stripeEnabled: !selfHosted || stripe.isStripeConfigured(),
+      emailConfigured: (!selfHosted && !isSqlite) ? true : emailService.isEmailConfigured(),
+    })
+  } catch (e) {
+    logger.error(`Failed to load admin config with ${e}`)
+    return res.status(statusCodes['Internal Server Error']).send('Failed to load config')
+  }
+}
+
+exports.requireNotFrozen = function (req, res, next) {
+  if (selfHostedConfig.isAdminWritesFrozen(res.locals.admin)) {
+    return res
+      .status(statusCodes['Service Unavailable'])
+      .send('Writes are temporarily frozen for self-hosted migration export.')
+  }
+  return next()
+}
+
+exports.requireStripeConfigured = function (req, res, next) {
+  if (selfHostedConfig.isSelfHosted() && !stripe.isStripeConfigured()) {
+    return res
+      .status(statusCodes['Not Found'])
+      .send('Stripe billing is disabled in self-hosted mode.')
+  }
+  return next()
+}
+
+const _setExportFreeze = async (admin, freeze) => {
+  const params = conditionExpressionAdminExists(admin['email'], admin['admin-id'])
+  const frozenAt = new Date().toISOString()
+
+  if (freeze) {
+    params.UpdateExpression = 'SET #exportFrozen = :exportFrozen, #exportFrozenAt = :exportFrozenAt'
+    params.ExpressionAttributeNames['#exportFrozen'] = 'export-frozen'
+    params.ExpressionAttributeNames['#exportFrozenAt'] = 'export-frozen-at'
+    params.ExpressionAttributeValues[':exportFrozen'] = true
+    params.ExpressionAttributeValues[':exportFrozenAt'] = frozenAt
+  } else {
+    params.UpdateExpression = 'REMOVE #exportFrozen, #exportFrozenAt'
+    params.ExpressionAttributeNames['#exportFrozen'] = 'export-frozen'
+    params.ExpressionAttributeNames['#exportFrozenAt'] = 'export-frozen-at'
+  }
+
+  const ddbClient = connection.ddbClient()
+  await ddbClient.update(params).promise()
+  cache.invalidateAdmin(admin['admin-id'])
+
+  return freeze ? { exportFrozen: true, exportFrozenAt: frozenAt } : { exportFrozen: false }
+}
+
+exports.freezeWrites = async function (req, res) {
+  if (!selfHostedConfig.isSelfHostedExportEnabled()) {
+    return res.status(statusCodes['Not Found']).send('Self-hosted export is not enabled on this server.')
+  }
+  const admin = res.locals.admin
+  try {
+    const result = await _setExportFreeze(admin, true)
+    logger.info({ adminId: admin['admin-id'] }, 'Froze tenant writes for self-hosted export')
+    return res.send(result)
+  } catch (e) {
+    logger.error(`Failed to freeze writes for admin '${admin['admin-id']}' with ${e}`)
+    return res.status(statusCodes['Internal Server Error']).send('Failed to freeze writes')
+  }
+}
+
+exports.unfreezeWrites = async function (req, res) {
+  if (!selfHostedConfig.isSelfHostedExportEnabled()) {
+    return res.status(statusCodes['Not Found']).send('Self-hosted export is not enabled on this server.')
+  }
+  const admin = res.locals.admin
+  try {
+    const result = await _setExportFreeze(admin, false)
+    logger.info({ adminId: admin['admin-id'] }, 'Unfroze tenant writes')
+    return res.send(result)
+  } catch (e) {
+    logger.error(`Failed to unfreeze writes for admin '${admin['admin-id']}' with ${e}`)
+    return res.status(statusCodes['Internal Server Error']).send('Failed to unfreeze writes')
+  }
+}
+
+exports.exportSelfHosted = async function (req, res) {
+  if (!selfHostedConfig.isSelfHostedExportEnabled()) {
+    return res.status(statusCodes['Not Found']).send('Self-hosted export is not enabled on this server.')
+  }
+
+  const admin = res.locals.admin
+  const adminId = admin['admin-id']
+  const shouldFreeze = Boolean(req.body && req.body.freeze)
+  let workDir = null
+
+  const cleanup = () => {
+    if (!workDir) return
+    const dirToRemove = workDir
+    workDir = null
+    try {
+      const files = fs.readdirSync(dirToRemove)
+      for (let i = 0; i < files.length; i++) {
+        try { fs.unlinkSync(path.join(dirToRemove, files[i])) } catch { /* ignore */ }
+      }
+      fs.rmdirSync(dirToRemove)
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  try {
+    if (shouldFreeze && !admin['export-frozen']) {
+      await _setExportFreeze(admin, true)
+    }
+
+    workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'userbase-tenant-export-'))
+    const dbPath = path.join(workDir, 'userbase.db')
+    const gzPath = path.join(workDir, 'userbase.db.gz')
+
+    const manifest = await exporter.exportTenantToSqlite({
+      adminId,
+      outputPath: dbPath,
+      gzipOutputPath: gzPath,
+    })
+
+    const filename = `userbase-export-${adminId}.db.gz`
+    res.setHeader('Content-Type', 'application/gzip')
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
+    res.setHeader('Content-Length', manifest.gzipBytes)
+    res.setHeader('X-Userbase-Export-Sha256', manifest.sha256)
+    res.setHeader('X-Userbase-Export-Counts', JSON.stringify(manifest.counts))
+
+    const stream = fs.createReadStream(gzPath)
+    stream.on('error', (err) => {
+      logger.error({ adminId, err }, 'Error streaming self-hosted export')
+      cleanup()
+      if (!res.headersSent) {
+        res.status(statusCodes['Internal Server Error']).send('Failed to stream export')
+      } else {
+        res.destroy(err)
+      }
+    })
+    res.on('close', cleanup)
+    res.on('finish', cleanup)
+    stream.pipe(res)
+  } catch (e) {
+    cleanup()
+    logger.error({ adminId, err: e }, 'Failed to export tenant for self-hosting')
+    if (!res.headersSent) {
+      return res.status(statusCodes['Internal Server Error']).send('Failed to export tenant data')
+    }
+  }
+}
+
+exports.downloadBackup = async function (req, res) {
+  if (!selfHostedConfig.isSelfHosted() || !selfHostedConfig.isSqliteBackend()) {
+    return res.status(statusCodes['Not Found']).send('Consistent SQLite backup is only available in self-hosted SQLite mode.')
+  }
+
+  const admin = res.locals.admin
+  const adminId = admin['admin-id']
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'userbase-backup-'))
+  const snapshotPath = path.join(workDir, 'userbase-backup.db')
+
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    try { if (fs.existsSync(snapshotPath)) fs.unlinkSync(snapshotPath) } catch { /* ignore */ }
+    try { fs.rmdirSync(workDir) } catch { /* ignore */ }
+  }
+
+  try {
+    await sqlite.createConsistentBackup(snapshotPath)
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const filename = `userbase-backup-${stamp}.db.gz`
+    res.setHeader('Content-Type', 'application/gzip')
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
+
+    const input = fs.createReadStream(snapshotPath)
+    const gzip = zlib.createGzip({ level: 6 })
+
+    const onError = (err) => {
+      logger.error({ adminId, err }, 'Error streaming SQLite backup')
+      cleanup()
+      if (!res.headersSent) {
+        res.status(statusCodes['Internal Server Error']).send('Failed to stream backup')
+      } else {
+        res.destroy(err)
+      }
+    }
+
+    input.on('error', onError)
+    gzip.on('error', onError)
+    res.on('close', cleanup)
+    res.on('finish', cleanup)
+
+    input.pipe(gzip).pipe(res)
+  } catch (e) {
+    cleanup()
+    logger.error({ adminId, err: e }, 'Failed to create consistent SQLite backup')
+    if (!res.headersSent) {
+      return res.status(statusCodes['Internal Server Error']).send('Failed to create backup')
+    }
+  }
+}

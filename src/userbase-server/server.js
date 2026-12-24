@@ -1,4 +1,6 @@
+import fs from 'fs'
 import path from 'path'
+import cors from 'cors'
 import expressLogger from 'express-pino-logger'
 import WebSocket from 'ws'
 import http from 'http'
@@ -18,8 +20,49 @@ import responseBuilder from './responseBuilder'
 import { trimReq, truncateSessionId, wait, clientCanReadAndWriteBundleChunks } from './utils'
 import stripe from './stripe'
 import cache from './cache'
+import selfHostedConfig from './selfHostedConfig'
 
 const adminPanelDir = '/admin-panel/dist'
+
+const normalizeDuplicateSlashes = (rawUrl) => {
+  if (!rawUrl || typeof rawUrl !== 'string') return rawUrl
+  const qIdx = rawUrl.indexOf('?')
+  if (qIdx === -1) {
+    return rawUrl.replace(/\/{2,}/g, '/')
+  }
+  return rawUrl.slice(0, qIdx).replace(/\/{2,}/g, '/') + rawUrl.slice(qIdx)
+}
+
+const resolveSdkBundlePath = (filename) => {
+  const candidates = [
+    path.join(__dirname, '../userbase-js/dist', filename),
+    path.join(__dirname, '../../userbase-js/dist', filename),
+    path.join(process.cwd(), 'src/userbase-js/dist', filename),
+  ]
+  for (let i = 0; i < candidates.length; i++) {
+    if (fs.existsSync(candidates[i])) return candidates[i]
+  }
+  return null
+}
+
+const WRITE_WS_ACTIONS = new Set([
+  'UpdateUser',
+  'DeleteUser',
+  'Insert',
+  'Update',
+  'Delete',
+  'BatchTransaction',
+  'InitBundleUpload',
+  'CompleteBundleUpload',
+  'GenerateFileId',
+  'UploadFileChunk',
+  'CompleteFileUpload',
+  'ShareDatabase',
+  'ShareDatabaseToken',
+  'SaveDatabase',
+  'ModifyDatabasePermissions',
+  'VerifyUser',
+])
 
 const ONE_KB = 1024
 const ONE_MB = 1024 * ONE_KB
@@ -69,6 +112,9 @@ async function start(express, app, userbaseConfig = {}) {
 
     const server = httpsServer || httpServer
     server.on('upgrade', (req, socket, head) => {
+      if (selfHostedConfig.isSelfHosted()) {
+        req.url = normalizeDuplicateSlashes(req.url)
+      }
       const res = new http.ServerResponse(req)
       res.assignSocket(socket)
       res.on('finish', () => res.socket.destroy())
@@ -131,6 +177,20 @@ async function start(express, app, userbaseConfig = {}) {
             logChildObject.requestId = requestId
             logChildObject.action = action
             logger.child(logChildObject).debug('Received WebSocket request')
+
+            const isWriteAction = WRITE_WS_ACTIONS.has(action) ||
+              (action === 'OpenDatabase' && Boolean(params.newDatabaseParams))
+            if (isWriteAction) {
+              const latestAdmin = await admin.findAdminByAdminId(adminId)
+              if (selfHostedConfig.isAdminWritesFrozen(latestAdmin)) {
+                response = responseBuilder.errorResponse(statusCodes['Service Unavailable'], {
+                  name: 'WritesFrozenForExport',
+                  message: 'Writes are temporarily frozen for self-hosted migration export.'
+                })
+                ws.send(JSON.stringify({ requestId, response, route: action }))
+                return
+              }
+            }
 
             if (action === 'SignOut') {
               response = await userController.signOut(params.sessionId)
@@ -629,15 +689,41 @@ async function start(express, app, userbaseConfig = {}) {
       next()
     })
 
+    if (selfHostedConfig.isSelfHosted()) {
+      app.use(function (req, res, next) {
+        req.url = normalizeDuplicateSlashes(req.url)
+        next()
+      })
+    }
+
     app.get('/ping', function (req, res) {
       res.send('Healthy')
     })
+
+    if (selfHostedConfig.isSelfHosted()) {
+      const serveSdkFile = (filename, contentType) => (req, res) => {
+        const sdkPath = resolveSdkBundlePath(filename)
+        if (!sdkPath) {
+          return res.status(statusCodes['Not Found']).send(`SDK file ${filename} not found`)
+        }
+        res.setHeader('Content-Type', contentType)
+        res.setHeader('Cache-Control', 'public, max-age=300')
+        return res.sendFile(sdkPath)
+      }
+
+      app.get('/sdk/2/userbase.js', cors(), serveSdkFile('userbase.js', 'application/javascript; charset=utf-8'))
+      app.get('/sdk/2/userbase.js.map', cors(), serveSdkFile('userbase.js.map', 'application/json; charset=utf-8'))
+    }
 
     app.use(expressLogger({ logger }))
 
     // Userbase user API
     const v1Api = express.Router()
     app.use('/v1/api', v1Api)
+
+    if (selfHostedConfig.isSelfHosted()) {
+      v1Api.use(cors())
+    }
 
     v1Api.use(bodyParser.json())
 
@@ -673,51 +759,57 @@ async function start(express, app, userbaseConfig = {}) {
     // must come after stripe/webhook to ensure parsing done correctly
     v1Admin.use(bodyParser.json())
 
+    v1Admin.get('/config', admin.getConfig)
+    v1Admin.get('/backup', admin.authenticateAdmin, admin.downloadBackup)
+    v1Admin.post('/freeze-writes', admin.authenticateAdmin, admin.freezeWrites)
+    v1Admin.post('/unfreeze-writes', admin.authenticateAdmin, admin.unfreezeWrites)
+    v1Admin.post('/export-self-hosted', admin.authenticateAdmin, admin.exportSelfHosted)
+
     v1Admin.post('/create-admin', admin.createAdminController)
     v1Admin.post('/sign-in', admin.signInAdmin)
     v1Admin.post('/sign-out', admin.authenticateAdmin, admin.signOutAdmin)
-    v1Admin.post('/create-app', admin.authenticateAdmin, appController.createAppController)
+    v1Admin.post('/create-app', admin.authenticateAdmin, admin.requireNotFrozen, appController.createAppController)
     v1Admin.post('/list-apps', admin.authenticateAdmin, appController.listApps)
     v1Admin.post('/list-app-users', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppName: true }), appController.listAppUsers)
-    v1Admin.post('/delete-app', admin.authenticateAdmin, appController.deleteApp)
-    v1Admin.post('/permanent-delete-app', admin.authenticateAdmin, appController.permanentDeleteAppController)
-    v1Admin.post('/delete-user', admin.authenticateAdmin, admin.deleteUser)
-    v1Admin.post('/permanent-delete-user', admin.authenticateAdmin, admin.permanentDeleteUser)
+    v1Admin.post('/delete-app', admin.authenticateAdmin, admin.requireNotFrozen, appController.deleteApp)
+    v1Admin.post('/permanent-delete-app', admin.authenticateAdmin, admin.requireNotFrozen, appController.permanentDeleteAppController)
+    v1Admin.post('/delete-user', admin.authenticateAdmin, admin.requireNotFrozen, admin.deleteUser)
+    v1Admin.post('/permanent-delete-user', admin.authenticateAdmin, admin.requireNotFrozen, admin.permanentDeleteUser)
     v1Admin.post('/delete-admin', admin.authenticateAdmin, admin.deleteAdmin)
-    v1Admin.post('/update-admin', admin.authenticateAdmin, admin.updateAdmin)
+    v1Admin.post('/update-admin', admin.authenticateAdmin, admin.requireNotFrozen, admin.updateAdmin)
     v1Admin.post('/change-password', admin.authenticateAdmin, admin.changePassword)
     v1Admin.post('/forgot-password', admin.forgotPassword)
     v1Admin.get('/access-tokens', admin.authenticateAdmin, admin.getAccessTokens)
     v1Admin.post('/access-token', admin.authenticateAdmin, admin.generateAccessToken)
     v1Admin.delete('/access-token', admin.authenticateAdmin, admin.deleteAccessToken)
     v1Admin.get('/account', admin.authenticateAdmin, admin.getAdminAccount)
-    v1Admin.post('/apps/:appId/encryption-mode', admin.authenticateAdmin, appController.modifyEncryptionMode)
-    v1Admin.post('/apps/:appId/domain', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppId: true }), appController.addDomainToWhitelist)
+    v1Admin.post('/apps/:appId/encryption-mode', admin.authenticateAdmin, admin.requireNotFrozen, appController.modifyEncryptionMode)
+    v1Admin.post('/apps/:appId/domain', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppId: true }), admin.requireNotFrozen, appController.addDomainToWhitelist)
     v1Admin.get('/apps/:appName/domains', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppName: true }), appController.getDomainWhitelist)
-    v1Admin.delete('/apps/:appId/domain', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppId: true }), appController.deleteDomainFromWhitelist)
+    v1Admin.delete('/apps/:appId/domain', (req, res, next) => admin.authenticateAdmin(req, res, next, { authenticateAppId: true }), admin.requireNotFrozen, appController.deleteDomainFromWhitelist)
 
     // endpoints for admin to manage their own account's payments to Userbase
-    v1Admin.post('/stripe/create-saas-payment-session', admin.authenticateAdmin, admin.createSaasPaymentSession)
-    v1Admin.post('/stripe/update-saas-payment-session', admin.authenticateAdmin, admin.updateSubscriptionPaymentSession)
-    v1Admin.post('/stripe/cancel-saas-subscription', admin.authenticateAdmin, admin.cancelSaasSubscription)
-    v1Admin.post('/stripe/resume-saas-subscription', admin.authenticateAdmin, admin.resumeSaasSubscription)
-    v1Admin.post('/stripe/storage-plan', admin.authenticateAdmin, admin.subscribeToStoragePlan)
-    v1Admin.post('/stripe/cancel-storage-subscription', admin.authenticateAdmin, admin.cancelStorageSubscription)
-    v1Admin.post('/stripe/resume-storage-subscription', admin.authenticateAdmin, admin.resumeStorageSubscription)
+    v1Admin.post('/stripe/create-saas-payment-session', admin.authenticateAdmin, admin.requireStripeConfigured, admin.createSaasPaymentSession)
+    v1Admin.post('/stripe/update-saas-payment-session', admin.authenticateAdmin, admin.requireStripeConfigured, admin.updateSubscriptionPaymentSession)
+    v1Admin.post('/stripe/cancel-saas-subscription', admin.authenticateAdmin, admin.requireStripeConfigured, admin.cancelSaasSubscription)
+    v1Admin.post('/stripe/resume-saas-subscription', admin.authenticateAdmin, admin.requireStripeConfigured, admin.resumeSaasSubscription)
+    v1Admin.post('/stripe/storage-plan', admin.authenticateAdmin, admin.requireStripeConfigured, admin.subscribeToStoragePlan)
+    v1Admin.post('/stripe/cancel-storage-subscription', admin.authenticateAdmin, admin.requireStripeConfigured, admin.cancelStorageSubscription)
+    v1Admin.post('/stripe/resume-storage-subscription', admin.authenticateAdmin, admin.requireStripeConfigured, admin.resumeStorageSubscription)
 
     // endpoints for admin to use payment portal to accept payments from their users
-    v1Admin.post('/stripe/connection/:authorizationCode', admin.authenticateAdmin, admin.completeStripeConnection)
-    v1Admin.delete('/stripe/connection', admin.authenticateAdmin, admin.disconnectStripeAccount)
-    v1Admin.post('/stripe/connected/apps/:appId/trial-period', admin.authenticateAdmin, appController.setTrialPeriod)
-    v1Admin.delete('/stripe/connected/apps/:appId/trial-period', admin.authenticateAdmin, appController.deleteTrial)
-    v1Admin.post('/stripe/connected/apps/:appId/enable-test-payments', admin.authenticateAdmin, appController.enableTestPayments)
-    v1Admin.post('/stripe/connected/apps/:appId/enable-prod-payments', admin.authenticateAdmin, appController.enableProdPayments)
-    v1Admin.post('/stripe/connected/apps/:appId/payment-required', admin.authenticateAdmin, appController.setPaymentRequired)
-    v1Admin.post('/stripe/connected/apps/:appId/enable-automatic-tax', admin.authenticateAdmin, appController.setEnableAutomaticTax)
-    v1Admin.post('/stripe/connected/apps/:appId/allow-promotion-codes', admin.authenticateAdmin, appController.setAllowPromotionCodes)
+    v1Admin.post('/stripe/connection/:authorizationCode', admin.authenticateAdmin, admin.requireStripeConfigured, admin.completeStripeConnection)
+    v1Admin.delete('/stripe/connection', admin.authenticateAdmin, admin.requireStripeConfigured, admin.disconnectStripeAccount)
+    v1Admin.post('/stripe/connected/apps/:appId/trial-period', admin.authenticateAdmin, admin.requireStripeConfigured, appController.setTrialPeriod)
+    v1Admin.delete('/stripe/connected/apps/:appId/trial-period', admin.authenticateAdmin, admin.requireStripeConfigured, appController.deleteTrial)
+    v1Admin.post('/stripe/connected/apps/:appId/enable-test-payments', admin.authenticateAdmin, admin.requireStripeConfigured, appController.enableTestPayments)
+    v1Admin.post('/stripe/connected/apps/:appId/enable-prod-payments', admin.authenticateAdmin, admin.requireStripeConfigured, appController.enableProdPayments)
+    v1Admin.post('/stripe/connected/apps/:appId/payment-required', admin.authenticateAdmin, admin.requireStripeConfigured, appController.setPaymentRequired)
+    v1Admin.post('/stripe/connected/apps/:appId/enable-automatic-tax', admin.authenticateAdmin, admin.requireStripeConfigured, appController.setEnableAutomaticTax)
+    v1Admin.post('/stripe/connected/apps/:appId/allow-promotion-codes', admin.authenticateAdmin, admin.requireStripeConfigured, appController.setAllowPromotionCodes)
 
     // Access token endpoints
-    v1Admin.post('/users/:userId', admin.authenticateAccessToken, userController.updateProtectedProfile)
+    v1Admin.post('/users/:userId', admin.authenticateAccessToken, admin.requireNotFrozen, userController.updateProtectedProfile)
     v1Admin.get('/users/:userId', admin.authenticateAccessToken, userController.adminGetUserController)
     v1Admin.get('/apps/:appId', admin.authenticateAccessToken, appController.getAppController)
     v1Admin.get('/apps/:appId/users', admin.authenticateAccessToken, appController.listUsersWithPagination)
@@ -727,9 +819,11 @@ async function start(express, app, userbaseConfig = {}) {
 
     // internal server used to receive notifications of transactions and user updates from peers -- shouldn't be exposed to public
     const internalServer = express()
-    const internalServerPort = 9000
-    http.createServer(internalServer)
-      .listen(internalServerPort, () => logger.info(`Internal server listening on http port ${internalServerPort}....`))
+    const internalServerPort = userbaseConfig.internalServerPort !== undefined ? userbaseConfig.internalServerPort : 9000
+    const internalHttpServer = userbaseConfig.disableInternalServer
+      ? null
+      : http.createServer(internalServer)
+        .listen(internalServerPort, () => logger.info(`Internal server listening on http port ${internalServerPort}....`))
 
     internalServer.use(bodyParser.json())
     internalServer.post('/internal/notify-transaction', (req, res) => {
@@ -780,12 +874,16 @@ async function start(express, app, userbaseConfig = {}) {
       return res.end()
     })
 
+    return { httpServer, httpsServer, internalHttpServer, wss }
   } catch (e) {
-    if (e.message.includes('Please try again')) {
+    if (e && e.message && e.message.includes('Please try again')) {
       await wait(Math.random() * 8000)
       return start(express, app, userbaseConfig)
     } else {
       logger.child(e).fatal(`Unhandled error while launching server ${e}`)
+      if (selfHostedConfig.isSelfHosted() || selfHostedConfig.isSqliteBackend()) {
+        throw e
+      }
     }
   }
 }

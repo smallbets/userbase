@@ -18,6 +18,7 @@ import stripe from './stripe'
 import connections from './ws'
 import peers from './peers'
 import cache from './cache'
+import selfHostedConfig from './selfHostedConfig'
 
 const USER_METADATA_PROJECTION = {
   ProjectionExpression: '#userId, #username, #appId, #deleted, #ecdsaPublicKey, #rotatedKeys',
@@ -602,6 +603,16 @@ exports.signUp = async function (req, res) {
       }
     } else {
       logChildObject.adminId = admin['admin-id']
+    }
+
+    if (selfHostedConfig.isAdminWritesFrozen(admin)) {
+      throw {
+        status: statusCodes['Service Unavailable'],
+        error: {
+          name: 'WritesFrozenForExport',
+          message: 'Writes are temporarily frozen for self-hosted migration export.'
+        }
+      }
     }
 
     await _validateSubscription(admin, appId)

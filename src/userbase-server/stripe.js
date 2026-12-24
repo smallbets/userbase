@@ -3,9 +3,15 @@ import logger from './logger'
 import statusCodes from './statusCodes'
 import userController from './user'
 import adminController from './admin'
+import selfHostedConfig from './selfHostedConfig'
 
 let client
 let testClient
+
+const isStripeConfigured = () => Boolean(
+  process.env['sm.STRIPE_SECRET_KEY'] && process.env['sm.STRIPE_SECRET_TEST_KEY']
+)
+
 const getClient = (useTestClient = false) => {
   if (useTestClient && testClient) return testClient
   if (!useTestClient && client) return client
@@ -263,6 +269,9 @@ const _handleCheckoutSessionCompleted = async (logChildObject, session, stripeAc
 }
 
 const handleWebhook = async function (req, res, webhookOption) {
+  if (selfHostedConfig.isSelfHosted() && !isStripeConfigured()) {
+    return res.status(statusCodes['Not Found']).send('Stripe is not configured in self-hosted mode')
+  }
   let logChildObject = {}
   try {
     let webhookSecret
@@ -326,6 +335,9 @@ const handleWebhook = async function (req, res, webhookOption) {
 }
 
 const deleteSubscription = async (subscriptionId, subscriptionStatus, stripeAccount, useTestClient) => {
+  if (selfHostedConfig.isSelfHosted() && !isStripeConfigured()) {
+    return
+  }
   if (subscriptionId && subscriptionStatus !== 'canceled') {
     try {
       await getClient(useTestClient).subscriptions.del(subscriptionId, { stripeAccount })
@@ -342,6 +354,7 @@ const WEBHOOK_OPTIONS = {
 }
 
 export default {
+  isStripeConfigured,
   getClient,
   getStripeSaasSubscriptionPlanId,
   getStripeSaasSubscriptionPlan2Id,
