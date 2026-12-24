@@ -3,6 +3,7 @@ import setup from './setup'
 import connection from './connection'
 import dbController from './db'
 import cache from './cache'
+import selfHostedConfig from './selfHostedConfig'
 import { estimateSizeOfDdbItem, wait } from './utils'
 
 const DEFAULT_TIME_SINCE_LAST_METER = 1000 * 60 * 60 * 24 * 7 // 7 days
@@ -429,6 +430,10 @@ const meterApps = async (nightlyId, admin) => {
 const meterAdmin = async (nightlyId, admin) => {
   const start = Date.now()
   const logChildObject = { nightlyId, adminId: admin['admin-id'], email: admin['email'] }
+  if (selfHostedConfig.isSelfHostedExportEnabled() && selfHostedConfig.isAdminWritesFrozen(admin)) {
+    logger.child(logChildObject).info('Skipping metering for frozen admin')
+    return admin['size'] || 0
+  }
   if (skipMeter(start, admin, "admin", logChildObject)) {
     return admin['size']
   }

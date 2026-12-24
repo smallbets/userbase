@@ -32,13 +32,17 @@ const ddbWhileLoop = async (params, ddbQuery, action) => {
   }
 }
 
-const permanentDeleteDeletedItems = async (items, closeConnectedClients, permanentDelete) => {
+const permanentDeleteDeletedItems = async (items, closeConnectedClients, permanentDelete, shouldSkipItem = null) => {
   const permanentDeletePromises = []
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
 
     if (item['deleted']) {
+      if (shouldSkipItem && await shouldSkipItem(item)) {
+        continue
+      }
+
       // closing connected clients tries to prevent lingering clients from inserting data while purge is under way
       closeConnectedClients(item)
 
@@ -51,7 +55,7 @@ const permanentDeleteDeletedItems = async (items, closeConnectedClients, permane
   await Promise.all(permanentDeletePromises)
 }
 
-const scanForDeleted = async (TableName, closeConnectedClients, permanentDelete) => {
+const scanForDeleted = async (TableName, closeConnectedClients, permanentDelete, shouldSkipItem = null) => {
   const params = {
     TableName,
     FilterExpression: 'attribute_exists(#deleted)',
@@ -60,8 +64,20 @@ const scanForDeleted = async (TableName, closeConnectedClients, permanentDelete)
     },
   }
   const ddbQuery = (params) => connection.ddbClient().scan(params).promise()
-  const action = (items) => permanentDeleteDeletedItems(items, closeConnectedClients, permanentDelete)
+  const action = (items) => permanentDeleteDeletedItems(items, closeConnectedClients, permanentDelete, shouldSkipItem)
   await ddbWhileLoop(params, ddbQuery, action)
+}
+
+const isTenantFrozenByAdminId = async (adminId) => {
+  if (!selfHostedConfig.isSelfHostedExportEnabled() || !adminId) return false
+  const admin = await adminController.findAdminByAdminId(adminId)
+  return selfHostedConfig.isAdminWritesFrozen(admin)
+}
+
+const isTenantFrozenByAppId = async (appId, adminId = undefined, adminObj = undefined) => {
+  if (!selfHostedConfig.isSelfHostedExportEnabled()) return false
+  const admin = await _getAdmin(appId, adminId, adminObj)
+  return selfHostedConfig.isAdminWritesFrozen(admin)
 }
 
 const scanForDeletedApps = async (nightlyId) => {
@@ -72,7 +88,8 @@ const scanForDeletedApps = async (nightlyId) => {
   await scanForDeleted(
     setup.appsTableName,
     (app) => connections.closeAppsConnectedClients(app['app-id']),
-    (app) => appController.permanentDelete(app['admin-id'], app['app-name'], app['app-id'])
+    (app) => appController.permanentDelete(app['admin-id'], app['app-name'], app['app-id']),
+    (app) => isTenantFrozenByAdminId(app['admin-id'])
   )
 
   logger.child({ timeToPurge: Date.now() - start, ...logChildObject }).info('Finished scanning for deleted apps')
@@ -86,7 +103,8 @@ const scanForDeletedAdmins = async (nightlyId) => {
   await scanForDeleted(
     setup.adminTableName,
     (admin) => connections.closeAdminsConnectedClients(admin['admin-id']),
-    (admin) => adminController.permanentDelete(admin)
+    (admin) => adminController.permanentDelete(admin),
+    (admin) => selfHostedConfig.isSelfHostedExportEnabled() && selfHostedConfig.isAdminWritesFrozen(admin)
   )
 
   logger.child({ timeToPurge: Date.now() - start, ...logChildObject }).info('Finished scanning for deleted admins')
@@ -100,7 +118,8 @@ const scanForDeletedUsers = async (nightlyId) => {
   await scanForDeleted(
     setup.usersTableName,
     (user) => connections.closeUsersConnectedClients(user['user-id']),
-    (user) => userController.permanentDelete(user)
+    (user) => userController.permanentDelete(user),
+    (user) => isTenantFrozenByAppId(user['app-id'])
   )
 
   logger.child({ timeToPurge: Date.now() - start, ...logChildObject }).info('Finished scanning for deleted users')
@@ -301,6 +320,12 @@ const deleteUserFromUsersTable = async (user) => {
 const purgeUser = async (user, _adminId = undefined, _admin = undefined) => {
   const start = Date.now()
   const logChildObject = { userId: user['user-id'], appId: user['app-id'], username: user['username'], deleted: user['deleted'] }
+
+  if (await isTenantFrozenByAppId(user['app-id'], _adminId, _admin)) {
+    logger.child(logChildObject).info('Skipping user purge for frozen tenant')
+    return
+  }
+
   logger.child(logChildObject).info('Purging user')
 
   // purge user's databases that user is an owner of
@@ -441,6 +466,12 @@ const purgeAppUsers = async (app, _admin) => {
 const purgeApp = async (app, _admin = undefined) => {
   const start = Date.now()
   const logChildObject = { userId: app['user-id'], appId: app['app-id'], adminId: app['admin-id'], appName: app['app-name'], deleted: app['deleted'] }
+
+  if (await isTenantFrozenByAppId(app['app-id'], app['admin-id'], _admin)) {
+    logger.child(logChildObject).info('Skipping app purge for frozen tenant')
+    return
+  }
+
   logger.child(logChildObject).info('Purging app')
 
   await Promise.all([
@@ -532,6 +563,12 @@ const _deleteStripeCustomer = async (customerId) => {
 const purgeAdmin = async (admin) => {
   const start = Date.now()
   const logChildObject = { adminId: admin['admin-id'], email: admin['email'], deleted: admin['deleted'] }
+
+  if (selfHostedConfig.isSelfHostedExportEnabled() && selfHostedConfig.isAdminWritesFrozen(admin)) {
+    logger.child(logChildObject).info('Skipping admin purge for frozen tenant')
+    return
+  }
+
   logger.child(logChildObject).info('Purging admin')
 
   await Promise.all([

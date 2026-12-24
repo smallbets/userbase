@@ -72,7 +72,11 @@ const setSessionCookie = (res, sessionId) => {
   res.cookie(SESSION_COOKIE_NAME, sessionId, cookieResponseHeaders)
 }
 
-async function createAdmin(email, password, fullName, adminId = uuidv4(), receiveEmailUpdates, storePasswordInSecretsManager = false) {
+const SELF_HOSTED_BOOTSTRAP_SENTINEL_ADMIN_ID = '__userbase_self_hosted_bootstrap__'
+const SELF_HOSTED_BOOTSTRAP_SENTINEL_LABEL = '__bootstrap_lock__'
+const SELF_HOSTED_SIGNUP_DISABLED_MSG = 'Admin signup is disabled in self-hosted mode. Sign in with an existing admin account or set USERBASE_ALLOW_ADMIN_SIGNUP=1.'
+
+async function createAdmin(email, password, fullName, adminId = uuidv4(), receiveEmailUpdates, storePasswordInSecretsManager = false, options = {}) {
   if (!email || !password || !fullName) throw {
     status: statusCodes['Bad Request'],
     data: 'Missing required items'
@@ -82,6 +86,8 @@ async function createAdmin(email, password, fullName, adminId = uuidv4(), receiv
     status: statusCodes['Bad Request'],
     data: 'Invalid email'
   }
+
+  const atomicBootstrapLock = Boolean(options && options.atomicBootstrapLock)
 
   try {
     if (storePasswordInSecretsManager) {
@@ -125,11 +131,31 @@ async function createAdmin(email, password, fullName, adminId = uuidv4(), receiv
         },
       }
 
+      const transactItems = [
+        { Put: adminParams },
+        { Put: trialAppParams }
+      ]
+
+      if (atomicBootstrapLock) {
+        transactItems.push({
+          Put: {
+            TableName: setup.adminAccessTokensTableName,
+            Item: {
+              'admin-id': SELF_HOSTED_BOOTSTRAP_SENTINEL_ADMIN_ID,
+              label: SELF_HOSTED_BOOTSTRAP_SENTINEL_LABEL,
+              'bootstrap-admin-id': adminId,
+              'creation-date': creationDate,
+            },
+            ConditionExpression: 'attribute_not_exists(#adminId)',
+            ExpressionAttributeNames: {
+              '#adminId': 'admin-id'
+            },
+          }
+        })
+      }
+
       const params = {
-        TransactItems: [
-          { Put: adminParams },
-          { Put: trialAppParams }
-        ]
+        TransactItems: transactItems
       }
 
       const ddbClient = connection.ddbClient()
@@ -137,10 +163,16 @@ async function createAdmin(email, password, fullName, adminId = uuidv4(), receiv
       cache.invalidateAdmin(adminId)
       cache.invalidateApp(trialApp['app-id'])
     } catch (e) {
-      if (e.message.includes('[ConditionalCheckFailed')) {
+      if (e.message && e.message.includes('[ConditionalCheckFailed')) {
         throw {
           status: statusCodes['Conflict'],
           data: 'Admin already exists'
+        }
+      }
+      if (atomicBootstrapLock && e.message && e.message.includes('ConditionalCheckFailed]')) {
+        throw {
+          status: statusCodes['Forbidden'],
+          data: SELF_HOSTED_SIGNUP_DISABLED_MSG
         }
       }
       throw e
@@ -188,12 +220,13 @@ const canCreateAdmin = async () => {
 exports.canCreateAdmin = canCreateAdmin
 
 exports.createAdminController = async function (req, res) {
+  const enforceBootstrapLock = selfHostedConfig.isSelfHosted() && !selfHostedConfig.isAdminSignupExplicitlyAllowed()
   try {
     const allowed = await canCreateAdmin()
     if (!allowed) {
       return res
         .status(statusCodes['Forbidden'])
-        .send('Admin signup is disabled in self-hosted mode. Sign in with an existing admin account or set USERBASE_ALLOW_ADMIN_SIGNUP=1.')
+        .send(SELF_HOSTED_SIGNUP_DISABLED_MSG)
     }
   } catch (e) {
     logger.error(`Failed to check admin signup policy with ${e}`)
@@ -210,7 +243,9 @@ exports.createAdminController = async function (req, res) {
   const adminId = uuidv4()
   try {
     const storePasswordInSecretsManager = false
-    await createAdmin(email, password, fullName, adminId, receiveEmailUpdates, storePasswordInSecretsManager)
+    await createAdmin(email, password, fullName, adminId, receiveEmailUpdates, storePasswordInSecretsManager, {
+      atomicBootstrapLock: enforceBootstrapLock
+    })
   } catch (e) {
     return res
       .status(e.status)
@@ -1685,6 +1720,8 @@ exports.unfreezeWrites = async function (req, res) {
   }
 }
 
+const activeSelfHostedExports = new Set()
+
 exports.exportSelfHosted = async function (req, res) {
   if (!selfHostedConfig.isSelfHostedExportEnabled()) {
     return res.status(statusCodes['Not Found']).send('Self-hosted export is not enabled on this server.')
@@ -1692,10 +1729,24 @@ exports.exportSelfHosted = async function (req, res) {
 
   const admin = res.locals.admin
   const adminId = admin['admin-id']
+  if (activeSelfHostedExports.has(adminId)) {
+    return res.status(statusCodes['Conflict']).send('A self-hosted export is already in progress for this account.')
+  }
+  activeSelfHostedExports.add(adminId)
+
   const shouldFreeze = Boolean(req.body && req.body.freeze)
+  let frozeDuringThisRequest = false
   let workDir = null
+  let lockReleased = false
+
+  const releaseLock = () => {
+    if (lockReleased) return
+    lockReleased = true
+    activeSelfHostedExports.delete(adminId)
+  }
 
   const cleanup = () => {
+    releaseLock()
     if (!workDir) return
     const dirToRemove = workDir
     workDir = null
@@ -1713,6 +1764,7 @@ exports.exportSelfHosted = async function (req, res) {
   try {
     if (shouldFreeze && !admin['export-frozen']) {
       await _setExportFreeze(admin, true)
+      frozeDuringThisRequest = true
     }
 
     workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'userbase-tenant-export-'))
@@ -1747,9 +1799,22 @@ exports.exportSelfHosted = async function (req, res) {
     stream.pipe(res)
   } catch (e) {
     cleanup()
-    logger.error({ adminId, err: e }, 'Failed to export tenant for self-hosting')
+    let unfrozenOnError = false
+    if (frozeDuringThisRequest) {
+      try {
+        await _setExportFreeze(admin, false)
+        unfrozenOnError = true
+        logger.info({ adminId }, 'Automatically unfroze tenant writes after failed self-hosted export')
+      } catch (unfreezeErr) {
+        logger.error({ adminId, err: unfreezeErr }, 'Failed to automatically unfreeze tenant writes after failed export')
+      }
+    }
+    logger.error({ adminId, err: e, frozeDuringThisRequest, unfrozenOnError }, 'Failed to export tenant for self-hosting')
     if (!res.headersSent) {
-      return res.status(statusCodes['Internal Server Error']).send('Failed to export tenant data')
+      const msg = frozeDuringThisRequest && !unfrozenOnError
+        ? 'Failed to export tenant data. Writes remain frozen; use Unfreeze Writes to resume.'
+        : 'Failed to export tenant data'
+      return res.status(statusCodes['Internal Server Error']).send(msg)
     }
   }
 }

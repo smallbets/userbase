@@ -180,7 +180,7 @@ async function start(express, app, userbaseConfig = {}) {
 
             const isWriteAction = WRITE_WS_ACTIONS.has(action) ||
               (action === 'OpenDatabase' && Boolean(params.newDatabaseParams))
-            if (isWriteAction) {
+            if (selfHostedConfig.isSelfHostedExportEnabled() && isWriteAction) {
               const latestAdmin = await admin.findAdminByAdminId(adminId)
               if (selfHostedConfig.isAdminWritesFrozen(latestAdmin)) {
                 response = responseBuilder.errorResponse(statusCodes['Service Unavailable'], {

@@ -2264,6 +2264,16 @@ exports.initForgotPassword = async function (logChildObject, appId, username, de
     logChildObject.userId = user['user-id']
     logChildObject.adminId = admin['admin-id']
 
+    if (selfHostedConfig.isSelfHostedExportEnabled() && selfHostedConfig.isAdminWritesFrozen(admin)) {
+      throw {
+        status: statusCodes['Service Unavailable'],
+        error: {
+          name: 'WritesFrozenForExport',
+          message: 'Writes are temporarily frozen for self-hosted migration export.'
+        }
+      }
+    }
+
     if ((deleteEndToEndEncryptedDataValue !== undefined && deleteEndToEndEncryptedDataValue) ||
       (app['encryption-mode'] === 'server-side' && deleteEndToEndEncryptedDataValue === undefined)) {
 
@@ -2381,6 +2391,19 @@ const _generateSetAndSendTempPassword = async (user, app, deleteEndToEndEncrypte
 exports.forgotPassword = async function (logChildObject, forgotPasswordToken, userProvidedForgotPasswordToken, user, app) {
   try {
     logger.child(logChildObject).info('User forgot password')
+
+    if (selfHostedConfig.isSelfHostedExportEnabled() && app && app['admin-id']) {
+      const latestAdmin = await adminController.findAdminByAdminId(app['admin-id'])
+      if (selfHostedConfig.isAdminWritesFrozen(latestAdmin)) {
+        throw {
+          status: statusCodes['Service Unavailable'],
+          error: {
+            name: 'WritesFrozenForExport',
+            message: 'Writes are temporarily frozen for self-hosted migration export.'
+          }
+        }
+      }
+    }
 
     if (user['ecdsa-public-key']) {
       // check if client signed forgot password token successfully

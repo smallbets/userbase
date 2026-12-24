@@ -7,6 +7,8 @@ import connections from './ws'
 import logger from './logger'
 import appController from './app'
 import userController from './user'
+import adminController from './admin'
+import selfHostedConfig from './selfHostedConfig'
 import peers from './peers'
 import cache from './cache'
 import diskCache from './diskCache'
@@ -1512,6 +1514,37 @@ exports.uploadBundleChunk = async function (req, res) {
 
     if (!connections.isTokenCached(userId, databaseId + bundleSeqNo + bundleId)) {
       throw { status: statusCodes['Bad Request'], message: 'Token expired' }
+    }
+
+    if (selfHostedConfig.isSelfHostedExportEnabled()) {
+      let adminId = null
+      const userSockets = connections.sockets && connections.sockets[userId]
+      if (userSockets) {
+        const connKeys = Object.keys(userSockets)
+        for (let i = 0; i < connKeys.length; i++) {
+          const c = userSockets[connKeys[i]]
+          if (c && c.adminId) {
+            adminId = c.adminId
+            break
+          }
+        }
+      }
+      if (!adminId) {
+        const user = await userController.getUserMetadataByUserId(userId)
+        if (user && user['app-id']) {
+          const app = await appController.getAppByAppId(user['app-id'])
+          if (app && app['admin-id']) adminId = app['admin-id']
+        }
+      }
+      if (adminId) {
+        const latestAdmin = await adminController.findAdminByAdminId(adminId)
+        if (selfHostedConfig.isAdminWritesFrozen(latestAdmin)) {
+          throw {
+            status: statusCodes['Service Unavailable'],
+            message: 'Writes are temporarily frozen for self-hosted migration export.'
+          }
+        }
+      }
     }
 
     const contentLength = Number(req.headers['content-length'])

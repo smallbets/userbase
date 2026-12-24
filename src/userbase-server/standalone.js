@@ -2,6 +2,7 @@ import fs from 'fs'
 import express from 'express'
 import logger from './logger'
 import server from './server'
+import admin from './admin'
 import sqlite from './sqlite'
 import selfHostedConfig from './selfHostedConfig'
 
@@ -13,6 +14,7 @@ if (process.env.USERBASE_STORAGE_BACKEND === undefined) {
 }
 
 const CONFLICT_STATUS_CODE = 409
+const FORBIDDEN_STATUS_CODE = 403
 
 const startStandalone = async () => {
   const app = express()
@@ -43,14 +45,24 @@ const startStandalone = async () => {
   const bootstrapFullName = process.env.USERBASE_ADMIN_FULL_NAME || 'Admin'
   if (bootstrapEmail && bootstrapPassword) {
     try {
-      await server.createAdmin({
-        email: bootstrapEmail.toLowerCase(),
-        password: bootstrapPassword,
-        fullName: bootstrapFullName,
-      })
-      logger.info({ email: bootstrapEmail.toLowerCase() }, 'Bootstrapped initial self-hosted admin account')
+      const allowed = await admin.canCreateAdmin()
+      if (!allowed) {
+        logger.info('Skipping USERBASE_ADMIN_EMAIL bootstrap because an admin account already exists')
+      } else {
+        const atomicBootstrapLock = selfHostedConfig.isSelfHosted() && !selfHostedConfig.isAdminSignupExplicitlyAllowed()
+        await admin.createAdmin(
+          bootstrapEmail.toLowerCase(),
+          bootstrapPassword,
+          bootstrapFullName,
+          undefined,
+          undefined,
+          false,
+          { atomicBootstrapLock }
+        )
+        logger.info({ email: bootstrapEmail.toLowerCase() }, 'Bootstrapped initial self-hosted admin account')
+      }
     } catch (e) {
-      if (!e || e.status !== CONFLICT_STATUS_CODE) {
+      if (!e || (e.status !== CONFLICT_STATUS_CODE && e.status !== FORBIDDEN_STATUS_CODE)) {
         logger.warn({ err: e }, 'Failed to bootstrap initial admin account')
       }
     }
