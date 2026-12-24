@@ -1446,6 +1446,402 @@ const runAll = async () => {
     }
   })
 
+  await test('Exporter Bottleneck 1: skips pre-bundle transactions (<= bundle-seq-no), skips dbStates S3 listing for unbundled DBs, and honors includeBundledTransactions', async () => {
+    const dir = makeTempDir()
+    const { db: srcDb, ddb: srcDdb, s3: srcS3 } = openFreshMemoryClients()
+    try {
+      await srcDdb.put({
+        TableName: setup.adminTableName,
+        Item: { email: 'bundle-test@example.com', 'admin-id': 'admin-bnd', 'full-name': 'Bundle Admin' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.appsTableName,
+        Item: { 'admin-id': 'admin-bnd', 'app-name': 'BundleApp', 'app-id': 'app-bnd' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.usersTableName,
+        Item: { username: 'user1', 'app-id': 'app-bnd', 'user-id': 'usr-bnd-1' },
+      }).promise()
+
+      // Two databases: db-bundled (bundle-seq-no: 5) and db-unbundled (no bundle-seq-no)
+      await srcDdb.put({
+        TableName: setup.userDatabaseTableName,
+        Item: { 'user-id': 'usr-bnd-1', 'database-name-hash': 'h-bundled', 'database-id': 'db-bundled' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.userDatabaseTableName,
+        Item: { 'user-id': 'usr-bnd-1', 'database-name-hash': 'h-unbundled', 'database-id': 'db-unbundled' },
+      }).promise()
+
+      await srcDdb.put({
+        TableName: setup.databaseTableName,
+        Item: { 'database-id': 'db-bundled', 'bundle-seq-no': 5, 'next-seq-number': 8 },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.databaseTableName,
+        Item: { 'database-id': 'db-unbundled', 'next-seq-number': 4 },
+      }).promise()
+
+      // Seed transactions 1..8 for db-bundled (1..5 are dead pre-bundle, 6..8 are live post-bundle)
+      for (let seq = 1; seq <= 8; seq++) {
+        await srcDdb.put({
+          TableName: setup.transactionsTableName,
+          Item: { 'database-id': 'db-bundled', 'sequence-no': seq, command: 'Insert', item: `b-${seq}` },
+        }).promise()
+      }
+      // Seed transactions 1..4 for db-unbundled (all 4 must be exported)
+      for (let seq = 1; seq <= 4; seq++) {
+        await srcDdb.put({
+          TableName: setup.transactionsTableName,
+          Item: { 'database-id': 'db-unbundled', 'sequence-no': seq, command: 'Insert', item: `u-${seq}` },
+        }).promise()
+      }
+
+      // Seed S3 objects:
+      // - db-bundled has superseded bundle (seq 3), active bundle (seq 5), and a file
+      // - db-unbundled has an orphaned in-flight dbStates chunk (never listed/fetched) and a real file (must be exported)
+      await srcS3.putObject({ Bucket: 'src-states', Key: 'db-bundled/3/old/0', Body: 'old-bundle' }).promise()
+      await srcS3.putObject({ Bucket: 'src-states', Key: 'db-bundled/5/cur/0', Body: 'cur-bundle' }).promise()
+      await srcS3.putObject({ Bucket: 'src-states', Key: 'db-unbundled/1/orphan/0', Body: 'orphan-chunk' }).promise()
+      await srcS3.putObject({ Bucket: 'src-files', Key: 'db-bundled/f1/0', Body: 'bundled-file' }).promise()
+      await srcS3.putObject({ Bucket: 'src-files', Key: 'db-unbundled/f2/0', Body: 'unbundled-file' }).promise()
+
+      const dbStatesListPrefixes = []
+      const filesListPrefixes = []
+      const spyS3 = {
+        listObjectsV2: (params) => {
+          if (params.Bucket === 'src-states') dbStatesListPrefixes.push(params.Prefix)
+          if (params.Bucket === 'src-files') filesListPrefixes.push(params.Prefix)
+          return srcS3.listObjectsV2(params)
+        },
+        getObject: (params) => srcS3.getObject(params),
+      }
+
+      // 1. Default export (includeBundledTransactions: false)
+      const outDefault = path.join(dir, 'default.db')
+      const manifestDefault = await exporter.exportTenantToSqlite({
+        adminId: 'admin-bnd',
+        ddbClient: srcDdb,
+        s3Client: spyS3,
+        buckets: { dbStates: 'src-states', files: 'src-files' },
+        outputPath: outDefault,
+        gzipOutputPath: path.join(dir, 'default.db.gz'),
+      })
+
+      // db-bundled: only seq 6, 7, 8 (3 txs); db-unbundled: seq 1, 2, 3, 4 (4 txs) => 7 total
+      assert.strictEqual(manifestDefault.counts.transactions, 7)
+      assert.strictEqual(manifestDefault.counts.dbStateBlobs, 1)
+      assert.strictEqual(manifestDefault.counts.skippedSupersededDbStateBlobs, 1)
+      assert.strictEqual(manifestDefault.counts.skippedUnbundledDbStateListings, 1)
+      assert.strictEqual(manifestDefault.counts.fileBlobs, 2)
+
+      // Verify dbStates S3 listing was ONLY called for db-bundled, never for db-unbundled
+      assert.deepStrictEqual(dbStatesListPrefixes, ['db-bundled/'])
+      assert.deepStrictEqual(filesListPrefixes.slice().sort(), ['db-bundled/', 'db-unbundled/'])
+
+      const defaultDb = new Database(outDefault, { readonly: true })
+      const bundledSeqs = defaultDb
+        .prepare('SELECT sequence_no FROM transactions WHERE database_id = ? ORDER BY sequence_no ASC')
+        .all('db-bundled')
+        .map(r => r.sequence_no)
+      const unbundledSeqs = defaultDb
+        .prepare('SELECT sequence_no FROM transactions WHERE database_id = ? ORDER BY sequence_no ASC')
+        .all('db-unbundled')
+        .map(r => r.sequence_no)
+      assert.deepStrictEqual(bundledSeqs, [6, 7, 8])
+      assert.deepStrictEqual(unbundledSeqs, [1, 2, 3, 4])
+
+      const exportedBlobs = defaultDb
+        .prepare('SELECT bucket, key FROM blobs ORDER BY bucket, key')
+        .all()
+      assert.deepStrictEqual(exportedBlobs, [
+        { bucket: 'database-states', key: 'db-bundled/5/cur/0' },
+        { bucket: 'files', key: 'db-bundled/f1/0' },
+        { bucket: 'files', key: 'db-unbundled/f2/0' },
+      ])
+      assert.strictEqual(defaultDb.pragma('quick_check')[0].quick_check, 'ok')
+      defaultDb.close()
+
+      // 2. Explicit includeBundledTransactions: true exports ALL 8 + 4 = 12 transactions
+      const outFull = path.join(dir, 'full.db')
+      const manifestFull = await exporter.exportTenantToSqlite({
+        adminId: 'admin-bnd',
+        ddbClient: srcDdb,
+        s3Client: srcS3,
+        buckets: { dbStates: 'src-states', files: 'src-files' },
+        outputPath: outFull,
+        gzipOutputPath: path.join(dir, 'full.db.gz'),
+        includeBundledTransactions: true,
+      })
+
+      assert.strictEqual(manifestFull.counts.transactions, 12)
+      assert.strictEqual(manifestFull.counts.dbStateBlobs, 1)
+      assert.strictEqual(manifestFull.counts.fileBlobs, 2)
+
+      const fullDb = new Database(outFull, { readonly: true })
+      const fullBundledSeqs = fullDb
+        .prepare('SELECT sequence_no FROM transactions WHERE database_id = ? ORDER BY sequence_no ASC')
+        .all('db-bundled')
+        .map(r => r.sequence_no)
+      assert.deepStrictEqual(fullBundledSeqs, [1, 2, 3, 4, 5, 6, 7, 8])
+      assert.strictEqual(fullDb.pragma('quick_check')[0].quick_check, 'ok')
+      fullDb.close()
+    } finally {
+      srcDb.close()
+      rmDirRecursive(dir)
+    }
+  })
+
+  await test('Exporter Bottleneck 2: bounded concurrency pools (user/db/blob) produce exact deterministic counts and pass PRAGMA quick_check', async () => {
+    const dir = makeTempDir()
+    const { db: srcDb, ddb: srcDdb, s3: srcS3 } = openFreshMemoryClients()
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const NUM_USERS = 24
+      const NUM_DBS = 32
+
+      await srcDdb.put({
+        TableName: setup.adminTableName,
+        Item: { email: 'conc@example.com', 'admin-id': 'admin-conc', 'full-name': 'Conc Admin' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.appsTableName,
+        Item: { 'admin-id': 'admin-conc', 'app-name': 'ConcApp', 'app-id': 'app-conc' },
+      }).promise()
+
+      for (let u = 0; u < NUM_USERS; u++) {
+        await srcDdb.put({
+          TableName: setup.usersTableName,
+          Item: { username: `user-${u}`, 'app-id': 'app-conc', 'user-id': `u-${u}` },
+        }).promise()
+      }
+
+      let expectedActiveUserDbs = 0
+      let expectedExpiredUserDbs = 0
+      let expectedTransactions = 0
+      let expectedDbStateBlobs = 0
+      let expectedSupersededBlobs = 0
+      let expectedSkippedUnbundledListings = 0
+      let expectedFileBlobs = 0
+
+      // Assign each DB to an owner user + share some DBs across a second user to verify deduplication
+      for (let d = 0; d < NUM_DBS; d++) {
+        const dbId = `db-${String(d).padStart(3, '0')}`
+        const ownerIdx = d % NUM_USERS
+        await srcDdb.put({
+          TableName: setup.userDatabaseTableName,
+          Item: { 'user-id': `u-${ownerIdx}`, 'database-name-hash': `own-${dbId}`, 'database-id': dbId },
+        }).promise()
+        expectedActiveUserDbs += 1
+
+        if (d % 4 === 0) {
+          const sharedIdx = (ownerIdx + 1) % NUM_USERS
+          await srcDdb.put({
+            TableName: setup.userDatabaseTableName,
+            Item: { 'user-id': `u-${sharedIdx}`, 'database-name-hash': `shared-${dbId}`, 'database-id': dbId },
+          }).promise()
+          expectedActiveUserDbs += 1
+        }
+
+        const isBundled = d % 2 === 0
+        if (isBundled) {
+          await srcDdb.put({
+            TableName: setup.databaseTableName,
+            Item: { 'database-id': dbId, 'bundle-seq-no': 3, 'next-seq-number': 5 },
+          }).promise()
+          for (let seq = 1; seq <= 5; seq++) {
+            await srcDdb.put({
+              TableName: setup.transactionsTableName,
+              Item: { 'database-id': dbId, 'sequence-no': seq, command: 'Insert', payload: `${dbId}-${seq}` },
+            }).promise()
+          }
+          expectedTransactions += 2 // only seq 4 and 5 (> 3)
+
+          await srcS3.putObject({ Bucket: 'conc-states', Key: `${dbId}/1/old/0`, Body: `old-${dbId}` }).promise()
+          await srcS3.putObject({ Bucket: 'conc-states', Key: `${dbId}/3/cur/0`, Body: `cur-${dbId}` }).promise()
+          expectedSupersededBlobs += 1
+          expectedDbStateBlobs += 1
+        } else {
+          await srcDdb.put({
+            TableName: setup.databaseTableName,
+            Item: { 'database-id': dbId, 'next-seq-number': 3 },
+          }).promise()
+          for (let seq = 1; seq <= 3; seq++) {
+            await srcDdb.put({
+              TableName: setup.transactionsTableName,
+              Item: { 'database-id': dbId, 'sequence-no': seq, command: 'Insert', payload: `${dbId}-${seq}` },
+            }).promise()
+          }
+          expectedTransactions += 3
+          expectedSkippedUnbundledListings += 1
+        }
+
+        if (d % 3 === 0) {
+          await srcS3.putObject({ Bucket: 'conc-files', Key: `${dbId}/file/0`, Body: `file-${dbId}` }).promise()
+          expectedFileBlobs += 1
+        }
+      }
+
+      // Add a few expired user-databases
+      for (let u = 0; u < 4; u++) {
+        await srcDdb.put({
+          TableName: setup.userDatabaseTableName,
+          Item: { 'user-id': `u-${u}`, 'database-name-hash': `exp-${u}`, 'database-id': `db-exp-${u}`, ttl: nowSec - 60 },
+        }).promise()
+        expectedExpiredUserDbs += 1
+      }
+
+      // Wrap DDB & S3 with small async jitter to force out-of-order concurrent completions and measure peak concurrency
+      const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+      const peaks = { userQueries: 0, dbGets: 0, blobGets: 0 }
+      const active = { userQueries: 0, dbGets: 0, blobGets: 0 }
+      let jitterSeed = 0
+      const nextJitterMs = () => {
+        jitterSeed = (jitterSeed * 7 + 3) % 6
+        return 2 + jitterSeed
+      }
+
+      const concurrentDdb = {
+        get: (params) => ({
+          promise: async () => {
+            const trackDb = params.TableName === setup.databaseTableName
+            if (trackDb) {
+              active.dbGets += 1
+              if (active.dbGets > peaks.dbGets) peaks.dbGets = active.dbGets
+            }
+            try {
+              await sleep(nextJitterMs())
+              return await srcDdb.get(params).promise()
+            } finally {
+              if (trackDb) active.dbGets -= 1
+            }
+          },
+        }),
+        query: (params) => ({
+          promise: async () => {
+            const trackUser = params.TableName === setup.userDatabaseTableName
+            if (trackUser) {
+              active.userQueries += 1
+              if (active.userQueries > peaks.userQueries) peaks.userQueries = active.userQueries
+            }
+            try {
+              await sleep(nextJitterMs())
+              const res = await srcDdb.query(params).promise()
+              // Simulate DynamoDB returning an expired TTL item before its background TTL sweeper runs
+              if (trackUser) {
+                const uid = params.ExpressionAttributeValues && params.ExpressionAttributeValues[':userId']
+                if (uid === 'u-0' || uid === 'u-1' || uid === 'u-2' || uid === 'u-3') {
+                  return {
+                    ...res,
+                    Items: res.Items.concat([{
+                      'user-id': uid,
+                      'database-name-hash': `exp-unswept-${uid}`,
+                      'database-id': `db-exp-unswept-${uid}`,
+                      ttl: nowSec - 60,
+                    }]),
+                  }
+                }
+              }
+              return res
+            } finally {
+              if (trackUser) active.userQueries -= 1
+            }
+          },
+        }),
+        scan: (params) => srcDdb.scan(params),
+      }
+
+      const concurrentS3 = {
+        listObjectsV2: (params) => ({
+          promise: async () => {
+            await sleep(nextJitterMs())
+            return await srcS3.listObjectsV2(params).promise()
+          },
+        }),
+        getObject: (params) => ({
+          promise: async () => {
+            active.blobGets += 1
+            if (active.blobGets > peaks.blobGets) peaks.blobGets = active.blobGets
+            try {
+              await sleep(nextJitterMs())
+              return await srcS3.getObject(params).promise()
+            } finally {
+              active.blobGets -= 1
+            }
+          },
+        }),
+      }
+
+      const progressEvents = []
+      const outPath = path.join(dir, 'concurrent.db')
+      const manifest = await exporter.exportTenantToSqlite({
+        adminId: 'admin-conc',
+        ddbClient: concurrentDdb,
+        s3Client: concurrentS3,
+        buckets: { dbStates: 'conc-states', files: 'conc-files' },
+        outputPath: outPath,
+        gzipOutputPath: path.join(dir, 'concurrent.db.gz'),
+        userConcurrency: 6,
+        dbConcurrency: 8,
+        blobConcurrency: 5,
+        onProgress: (ev) => progressEvents.push(ev),
+      })
+
+      // Verify bounded concurrency actually ran in parallel AND respected each pool's cap
+      assert(peaks.userQueries > 1 && peaks.userQueries <= 6, `Expected 1 < userQueries <= 6, got ${peaks.userQueries}`)
+      assert(peaks.dbGets > 1 && peaks.dbGets <= 8, `Expected 1 < dbGets <= 8, got ${peaks.dbGets}`)
+      assert(peaks.blobGets > 1 && peaks.blobGets <= 5, `Expected 1 < blobGets <= 5, got ${peaks.blobGets}`)
+
+      // Verify exact deterministic counts
+      assert.strictEqual(manifest.counts.users, NUM_USERS)
+      assert.strictEqual(manifest.counts.userDatabases, expectedActiveUserDbs)
+      assert.strictEqual(manifest.counts.skippedExpiredUserDatabases, expectedExpiredUserDbs)
+      assert.strictEqual(manifest.counts.databases, NUM_DBS)
+      assert.strictEqual(manifest.counts.transactions, expectedTransactions)
+      assert.strictEqual(manifest.counts.dbStateBlobs, expectedDbStateBlobs)
+      assert.strictEqual(manifest.counts.skippedSupersededDbStateBlobs, expectedSupersededBlobs)
+      assert.strictEqual(manifest.counts.skippedUnbundledDbStateListings, expectedSkippedUnbundledListings)
+      assert.strictEqual(manifest.counts.fileBlobs, expectedFileBlobs)
+
+      // Verify onProgress emitted completion events for all three phases
+      const phases = progressEvents.map(e => e.phase)
+      assert(phases.includes('users'), 'Expected users progress event')
+      assert(phases.includes('databases'), 'Expected databases progress event')
+      assert(phases.includes('blobs'), 'Expected blobs progress event')
+      assert.strictEqual(progressEvents.find(e => e.phase === 'users').completed, NUM_USERS)
+      assert.strictEqual(progressEvents.find(e => e.phase === 'databases').completed, NUM_DBS)
+      assert.strictEqual(progressEvents.find(e => e.phase === 'blobs').completed, expectedDbStateBlobs + expectedFileBlobs)
+
+      // Verify exported SQLite integrity and contents
+      const verifyDb = new Database(outPath, { readonly: true })
+      assert.strictEqual(verifyDb.pragma('quick_check')[0].quick_check, 'ok')
+      assert.strictEqual(verifyDb.prepare('SELECT COUNT(*) AS c FROM user_databases').get().c, expectedActiveUserDbs)
+      assert.strictEqual(verifyDb.prepare('SELECT COUNT(*) AS c FROM databases').get().c, NUM_DBS)
+      assert.strictEqual(verifyDb.prepare('SELECT COUNT(*) AS c FROM transactions').get().c, expectedTransactions)
+      assert.strictEqual(verifyDb.prepare('SELECT COUNT(*) AS c FROM blobs').get().c, expectedDbStateBlobs + expectedFileBlobs)
+
+      // Spot-check bundled vs unbundled DB transaction ranges and blob payload integrity
+      const sampleBundled = verifyDb
+        .prepare('SELECT sequence_no FROM transactions WHERE database_id = ? ORDER BY sequence_no ASC')
+        .all('db-000')
+        .map(r => r.sequence_no)
+      assert.deepStrictEqual(sampleBundled, [4, 5])
+      const sampleUnbundled = verifyDb
+        .prepare('SELECT sequence_no FROM transactions WHERE database_id = ? ORDER BY sequence_no ASC')
+        .all('db-001')
+        .map(r => r.sequence_no)
+      assert.deepStrictEqual(sampleUnbundled, [1, 2, 3])
+      const sampleBlob = verifyDb
+        .prepare('SELECT body FROM blobs WHERE bucket = ? AND key = ?')
+        .get('database-states', 'db-000/3/cur/0')
+      assert.strictEqual(sampleBlob.body.toString('utf8'), 'cur-db-000')
+      verifyDb.close()
+    } finally {
+      srcDb.close()
+      rmDirRecursive(dir)
+    }
+  })
+
   // eslint-disable-next-line no-console
   console.log(`\n${passed} passed, ${failed} failed (Node ${process.version})`)
   if (failed > 0) process.exit(1)
