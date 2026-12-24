@@ -103,6 +103,7 @@ exports.getDbStatesBucketName = getDbStatesBucketName
 exports.getFilesBucketName = getFilesBucketName
 
 let sm
+exports.setupSM = setupSM
 exports.getSecrets = getSecrets
 exports.updateSecrets = updateSecrets
 
@@ -524,9 +525,50 @@ async function createBucket(s3, params) {
   }).promise()
 }
 
+function getSecretsS3Config() {
+  const rawBucket = process.env.USERBASE_SECRETS_S3_BUCKET
+  const rawKey = process.env.USERBASE_SECRETS_S3_KEY
+  const hasBucket = rawBucket !== undefined && rawBucket !== ''
+  const hasKey = rawKey !== undefined && rawKey !== ''
+
+  if (!hasBucket && !hasKey) {
+    return null
+  }
+
+  const bucket = hasBucket ? rawBucket.trim() : ''
+  const key = hasKey ? rawKey.trim() : ''
+
+  if (!bucket || !key) {
+    throw new Error('Both USERBASE_SECRETS_S3_BUCKET and USERBASE_SECRETS_S3_KEY must be set to non-empty values to load secrets from S3')
+  }
+
+  return { bucket, key }
+}
+
+function getS3ClientForSecrets() {
+  const client = exports.s3()
+  if (client) return client
+  s3 = new aws.S3({ apiVersion: '2006-03-01', httpOptions: { agent: connection.httpsAgent } })
+  return s3
+}
+
+function getSecretsManagerClient() {
+  if (!sm) {
+    sm = new aws.SecretsManager({ httpOptions: { agent: connection.httpsAgent } })
+  }
+  return sm
+}
+
 async function setupSM() {
-  logger.info('Setting environment variables from secrets manager')
-  sm = new aws.SecretsManager({ httpOptions: { agent: connection.httpsAgent } })
+  const s3Config = getSecretsS3Config()
+
+  if (s3Config) {
+    logger.info(`Setting environment variables from S3 secrets object s3://${s3Config.bucket}/${s3Config.key}`)
+    getS3ClientForSecrets()
+  } else {
+    logger.info('Setting environment variables from secrets manager')
+    sm = new aws.SecretsManager({ httpOptions: { agent: connection.httpsAgent } })
+  }
 
   const secrets = await getSecrets()
 
@@ -547,9 +589,72 @@ async function setupDhSecret(secrets) {
   logger.info('Successfully created diffie hellman private key')
 }
 
-async function getSecrets() {
+async function getSecretsFromS3(s3Config) {
+  let data
   try {
-    await sm.createSecret({ Name: secretManagerSecretId }).promise()
+    data = await getS3ClientForSecrets().getObject({
+      Bucket: s3Config.bucket,
+      Key: s3Config.key
+    }).promise()
+  } catch (e) {
+    const isNotFound = e && (
+      e.code === 'NoSuchKey' ||
+      (e.statusCode === 404 && e.code !== 'NoSuchBucket')
+    )
+    if (isNotFound) {
+      logger.info(`Secrets object s3://${s3Config.bucket}/${s3Config.key} not found; initializing empty secrets`)
+      return {}
+    }
+
+    const errCode = (e && (e.code || e.name)) || 'UnknownError'
+    const errMsg = (e && e.message) || String(e)
+    const err = new Error(`Failed to read secrets from s3://${s3Config.bucket}/${s3Config.key} (${errCode}): ${errMsg}`)
+    if (e && e.code) err.code = e.code
+    if (e && e.statusCode) err.statusCode = e.statusCode
+    throw err
+  }
+
+  if (!data || data.Body === undefined || data.Body === null) {
+    throw new Error(`Secrets object s3://${s3Config.bucket}/${s3Config.key} is empty`)
+  }
+
+  let rawBody
+  if (Buffer.isBuffer(data.Body)) {
+    rawBody = data.Body.toString('utf8')
+  } else if (typeof data.Body === 'string') {
+    rawBody = data.Body
+  } else {
+    rawBody = Buffer.from(data.Body).toString('utf8')
+  }
+
+  if (!rawBody.trim()) {
+    throw new Error(`Secrets object s3://${s3Config.bucket}/${s3Config.key} is empty`)
+  }
+
+  let secrets
+  try {
+    secrets = JSON.parse(rawBody)
+  } catch {
+    throw new Error(`Failed to parse secrets JSON from s3://${s3Config.bucket}/${s3Config.key}`)
+  }
+
+  if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) {
+    throw new Error(`Invalid secrets JSON in s3://${s3Config.bucket}/${s3Config.key}: expected a JSON object`)
+  }
+
+  return secrets
+}
+
+async function getSecrets() {
+  const s3Config = getSecretsS3Config()
+  if (s3Config) {
+    return await getSecretsFromS3(s3Config)
+  }
+
+  const smClient = getSecretsManagerClient()
+
+  try {
+    await smClient.createSecret({ Name: secretManagerSecretId }).promise()
   } catch (e) {
     if (e.code !== 'ResourceExistsException') {
       throw e
@@ -557,7 +662,7 @@ async function getSecrets() {
   }
 
   try {
-    const secret = await sm.getSecretValue({ SecretId: secretManagerSecretId }).promise()
+    const secret = await smClient.getSecretValue({ SecretId: secretManagerSecretId }).promise()
     const secrets = JSON.parse(secret.SecretString)
     return secrets
   } catch (e) {
@@ -569,15 +674,30 @@ async function getSecrets() {
 }
 
 async function updateSecrets(secrets, secretKeyName, secretValue) {
-  secrets[secretKeyName] = secretValue
+  const s3Config = getSecretsS3Config()
+  const updatedSecrets = Object.assign({}, secrets)
+  updatedSecrets[secretKeyName] = secretValue
 
-  const params = {
-    SecretId: secretManagerSecretId,
-    SecretString: JSON.stringify(secrets)
+  if (s3Config) {
+    const params = {
+      Bucket: s3Config.bucket,
+      Key: s3Config.key,
+      Body: JSON.stringify(updatedSecrets),
+      ContentType: 'application/json',
+      ServerSideEncryption: 'AES256'
+    }
+
+    await getS3ClientForSecrets().putObject(params).promise()
+  } else {
+    const params = {
+      SecretId: secretManagerSecretId,
+      SecretString: JSON.stringify(updatedSecrets)
+    }
+
+    await getSecretsManagerClient().updateSecret(params).promise()
   }
 
-  await sm.updateSecret(params).promise()
-
+  secrets[secretKeyName] = secretValue
   process.env['sm.' + secretKeyName] = secretValue
 }
 
