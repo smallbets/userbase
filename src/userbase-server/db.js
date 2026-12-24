@@ -9,6 +9,7 @@ import appController from './app'
 import userController from './user'
 import peers from './peers'
 import cache from './cache'
+import diskCache from './diskCache'
 import {
   lastEvaluatedKeyToNextPageToken,
   nextPageTokenToLastEvaluatedKey,
@@ -50,6 +51,68 @@ const MAX_USERS_ALLOWED_FOR_ACCESS_CONTROL = 10
 
 const ONE_KB = 1024
 const KB_512 = 512 * ONE_KB
+
+const DEFAULT_BUNDLE_CLEANUP_GRACE_MS = MS_IN_A_DAY // 24 hours
+const S3_DELETE_OBJECTS_MAX_KEYS = 1000
+const STRICT_POSITIVE_INT_REGEX = /^[1-9][0-9]*$/
+
+const getBundleCleanupGraceMs = () => {
+  if (process.env.USERBASE_BUNDLE_CLEANUP_GRACE_MS !== undefined) {
+    const parsed = Number(process.env.USERBASE_BUNDLE_CLEANUP_GRACE_MS)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  return DEFAULT_BUNDLE_CLEANUP_GRACE_MS
+}
+exports.getBundleCleanupGraceMs = getBundleCleanupGraceMs
+
+const _readRequestBodyWithLimit = (req, maxBytes) => {
+  if (Buffer.isBuffer(req)) {
+    if (req.length === 0) return Promise.reject({ status: statusCodes['Bad Request'], message: 'Missing chunk' })
+    if (req.length > maxBytes) return Promise.reject({ status: statusCodes['Bad Request'], message: 'Chunk too large' })
+    return Promise.resolve(req)
+  }
+  if (req && Buffer.isBuffer(req.body) && typeof req.on !== 'function') {
+    if (req.body.length === 0) return Promise.reject({ status: statusCodes['Bad Request'], message: 'Missing chunk' })
+    if (req.body.length > maxBytes) return Promise.reject({ status: statusCodes['Bad Request'], message: 'Chunk too large' })
+    return Promise.resolve(req.body)
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let totalBytes = 0
+    let finished = false
+
+    const fail = (err) => {
+      if (finished) return
+      finished = true
+      reject(err)
+    }
+
+    req.on('data', (chunk) => {
+      if (finished) return
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      totalBytes += buf.length
+      if (totalBytes > maxBytes) {
+        fail({ status: statusCodes['Bad Request'], message: 'Chunk too large' })
+        return
+      }
+      chunks.push(buf)
+    })
+
+    req.on('end', () => {
+      if (finished) return
+      finished = true
+      if (totalBytes === 0) {
+        reject({ status: statusCodes['Bad Request'], message: 'Missing chunk' })
+        return
+      }
+      resolve(Buffer.concat(chunks, totalBytes))
+    })
+
+    req.on('aborted', () => fail(new Error('Request aborted while uploading bundle chunk')))
+    req.on('error', (err) => fail(err))
+  })
+}
 
 const getS3FileChunkKey = (databaseId, fileId, chunkNumber) => `${databaseId}/${fileId}/${chunkNumber}`
 const getS3DbStateChunkKey = (databaseId, bundleSeqNo, bundleId, chunkNo) => `${databaseId}/${bundleSeqNo}/${bundleId}/${chunkNo}`
@@ -1252,6 +1315,183 @@ exports.initBundleUpload = async function (userId, connectionId, databaseId, bun
   }
 }
 
+const cleanupSupersededBundles = async function (databaseId) {
+  if (process.env.USERBASE_DISABLE_BUNDLE_CLEANUP === '1') {
+    return { skipped: true, reason: 'disabled', deletedCount: 0, wouldDeleteCount: 0, dryRun: false, allSupersededCleaned: false }
+  }
+
+  if (!databaseId || typeof databaseId !== 'string') {
+    return { skipped: true, reason: 'invalid-database-id', deletedCount: 0, wouldDeleteCount: 0, dryRun: false, allSupersededCleaned: false }
+  }
+
+  const dryRun = process.env.USERBASE_BUNDLE_CLEANUP_DRY_RUN === '1'
+  const graceMs = getBundleCleanupGraceMs()
+
+  // ALWAYS re-read fresh from DynamoDB (bypassing cache) before deleting anything
+  const database = await findDatabaseByDatabaseId(databaseId)
+  if (!database) {
+    return { skipped: true, reason: 'database-not-found', deletedCount: 0, wouldDeleteCount: 0, dryRun, allSupersededCleaned: false }
+  }
+
+  const currentBundleSeqNo = database['bundle-seq-no']
+  if (typeof currentBundleSeqNo !== 'number' || !Number.isSafeInteger(currentBundleSeqNo) || currentBundleSeqNo <= 0) {
+    return { skipped: true, reason: 'no-active-bundle', deletedCount: 0, wouldDeleteCount: 0, dryRun, allSupersededCleaned: true }
+  }
+
+  // Strictly only touch database-states bucket (NEVER files bucket, NEVER DynamoDB transactions)
+  const bucketName = setup.getDbStatesBucketName()
+  const prefix = `${databaseId}/`
+  const s3 = setup.s3()
+
+  const prefixGroups = new Map() // bundleSeqNo -> { seqNo, keys: [], newestLastModifiedMs, hasInvalidLastModified }
+  const listParams = {
+    Bucket: bucketName,
+    Prefix: prefix,
+  }
+
+  let listResponse
+  do {
+    listResponse = await s3.listObjectsV2(listParams).promise()
+    const contents = (listResponse && listResponse.Contents) || []
+
+    for (let i = 0; i < contents.length; i++) {
+      const obj = contents[i]
+      if (!obj || typeof obj.Key !== 'string') continue
+      if (obj.Key.indexOf(prefix) !== 0) continue
+
+      const remainder = obj.Key.slice(prefix.length)
+      const slashIdx = remainder.indexOf('/')
+      if (slashIdx <= 0) continue
+
+      const seqStr = remainder.slice(0, slashIdx)
+      // Strictly parse positive base-10 integer only; skip unrecognized prefixes
+      if (!STRICT_POSITIVE_INT_REGEX.test(seqStr)) continue
+      const seqNo = Number(seqStr)
+      if (!Number.isSafeInteger(seqNo)) continue
+
+      let group = prefixGroups.get(seqNo)
+      if (!group) {
+        group = {
+          seqNo,
+          keys: [],
+          newestLastModifiedMs: -Infinity,
+          hasInvalidLastModified: false,
+        }
+        prefixGroups.set(seqNo, group)
+      }
+
+      group.keys.push(obj.Key)
+
+      if (!obj.LastModified) {
+        group.hasInvalidLastModified = true
+      } else {
+        const lmMs = new Date(obj.LastModified).getTime()
+        if (!Number.isFinite(lmMs)) {
+          group.hasInvalidLastModified = true
+        } else if (lmMs > group.newestLastModifiedMs) {
+          group.newestLastModifiedMs = lmMs
+        }
+      }
+    }
+
+    listParams.ContinuationToken = listResponse && listResponse.IsTruncated ? listResponse.NextContinuationToken : undefined
+  } while (listParams.ContinuationToken)
+
+  const now = Date.now()
+  const keysToDelete = []
+  let hasSupersededWithinGrace = false
+
+  for (const group of prefixGroups.values()) {
+    // NEVER delete active bundle or any newer in-flight bundle upload
+    if (group.seqNo >= currentBundleSeqNo) continue
+
+    // NEVER delete any prefix where ANY object is newer than grace period or has missing/invalid LastModified
+    if (group.hasInvalidLastModified || (now - group.newestLastModifiedMs) < graceMs) {
+      hasSupersededWithinGrace = true
+      continue
+    }
+
+    for (let i = 0; i < group.keys.length; i++) {
+      keysToDelete.push(group.keys[i])
+    }
+  }
+
+  if (keysToDelete.length === 0) {
+    return {
+      skipped: false,
+      deletedCount: 0,
+      wouldDeleteCount: 0,
+      dryRun,
+      allSupersededCleaned: !hasSupersededWithinGrace,
+    }
+  }
+
+  if (dryRun) {
+    logger.child({
+      databaseId,
+      currentBundleSeqNo,
+      graceMs,
+      dryRun: true,
+      wouldDeleteCount: keysToDelete.length,
+      sampleKeys: keysToDelete.slice(0, 10),
+    }).info('Dry-run: would delete superseded S3 bundle objects')
+
+    return {
+      skipped: false,
+      deletedCount: 0,
+      wouldDeleteCount: keysToDelete.length,
+      dryRun: true,
+      allSupersededCleaned: false,
+    }
+  }
+
+  for (let i = 0; i < keysToDelete.length; i += S3_DELETE_OBJECTS_MAX_KEYS) {
+    const batch = keysToDelete.slice(i, i + S3_DELETE_OBJECTS_MAX_KEYS)
+    await s3.deleteObjects({
+      Bucket: bucketName,
+      Delete: {
+        Objects: batch.map(Key => ({ Key })),
+        Quiet: true,
+      },
+    }).promise()
+
+    for (let j = 0; j < batch.length; j++) {
+      await diskCache.del(diskCache.NAMESPACES.DB_STATES, batch[j])
+    }
+  }
+
+  // Clear last-metered-bundle-seq-no so nightly meter re-measures reduced db-states-size accurately
+  try {
+    await connection.ddbClient().update({
+      TableName: setup.databaseTableName,
+      Key: { 'database-id': databaseId },
+      UpdateExpression: 'REMOVE #lastMeteredBundleSeqNo',
+      ConditionExpression: 'attribute_exists(#dbId)',
+      ExpressionAttributeNames: {
+        '#dbId': 'database-id',
+        '#lastMeteredBundleSeqNo': 'last-metered-bundle-seq-no',
+      },
+    }).promise()
+  } catch (e) {
+    logger.child({ databaseId, err: e }).warn('Failed to clear last-metered-bundle-seq-no after bundle cleanup')
+  }
+
+  logger.child({
+    databaseId,
+    currentBundleSeqNo,
+    deletedCount: keysToDelete.length,
+  }).info('Deleted superseded S3 bundle objects')
+
+  return {
+    skipped: false,
+    deletedCount: keysToDelete.length,
+    wouldDeleteCount: keysToDelete.length,
+    dryRun: false,
+    allSupersededCleaned: !hasSupersededWithinGrace,
+  }
+}
+exports.cleanupSupersededBundles = cleanupSupersededBundles
+
 exports.uploadBundleChunk = async function (req, res) {
   let logChildObject = {}
   try {
@@ -1261,7 +1501,12 @@ exports.uploadBundleChunk = async function (req, res) {
     const bundleSeqNo = Number(seqNo)
     const chunkNo = Number(chunkNumber)
 
-    if (!bundleSeqNo) throw { status: statusCodes['Bad Request'], message: `Missing bundle sequence number` }
+    if (!bundleSeqNo || !Number.isInteger(bundleSeqNo) || bundleSeqNo <= 0) {
+      throw { status: statusCodes['Bad Request'], message: 'Missing bundle sequence number' }
+    }
+    if (!Number.isInteger(chunkNo) || chunkNo < 0) {
+      throw { status: statusCodes['Bad Request'], message: 'Invalid chunk number' }
+    }
 
     if (!connections.isTokenCached(userId, databaseId + bundleSeqNo + bundleId)) {
       throw { status: statusCodes['Bad Request'], message: 'Token expired' }
@@ -1272,20 +1517,18 @@ exports.uploadBundleChunk = async function (req, res) {
     if (!contentLength) throw { status: statusCodes['Bad Request'], message: 'Missing chunk' }
     else if (contentLength > KB_512) throw { status: statusCodes['Bad Request'], message: 'Chunk too large' }
 
-    const database = await findDatabaseByDatabaseId(databaseId)
-    if (!database) throw { status: statusCodes['Not Found'], message: 'Database not found' }
-
-    const lastBundleSeqNo = database['bundle-seq-no']
-    if (lastBundleSeqNo >= bundleSeqNo) {
-      throw { status: statusCodes['Bad Request'], message: 'Bundle sequence no must be greater than current bundle' }
-    }
+    const chunkBuffer = await _readRequestBodyWithLimit(req, KB_512)
+    const s3Key = getS3DbStateChunkKey(databaseId, bundleSeqNo, bundleId, chunkNo)
 
     const dbStateParams = {
       Bucket: setup.getDbStatesBucketName(),
-      Key: getS3DbStateChunkKey(databaseId, bundleSeqNo, bundleId, chunkNo),
-      Body: req
+      Key: s3Key,
+      Body: chunkBuffer
     }
     await setup.s3().upload(dbStateParams).promise()
+
+    // Write-through to local disk cache only AFTER S3 upload succeeds (fail-open)
+    await diskCache.put(diskCache.NAMESPACES.DB_STATES, s3Key, chunkBuffer)
 
     logger.child(logChildObject).info('Uploaded bundle chunk')
     return res.status(statusCodes['Success']).send()
@@ -1295,6 +1538,7 @@ exports.uploadBundleChunk = async function (req, res) {
     logger.child(logChildObject).warn('Failed to upload bundle chunk')
 
     if (e.status && e.error) return res.status(e.status).send(e.error.message)
+    else if (e.status && e.message) return res.status(e.status).send(e.message)
     else return res.status(statusCodes['Internal Server Error']).send('Failed to upload bundle chunk')
   }
 }
@@ -1319,12 +1563,17 @@ exports.completeBundleUpload = async function (userId, connectionId, databaseId,
       throw { status: statusCodes['Bad Request'], message: 'Bundle sequence no must be greater than current bundle' }
     }
 
+    const writersKey = getS3DbWritersKey(databaseId, bundleSeqNo)
     const dbWritersParams = {
       Bucket: setup.getDbStatesBucketName(),
-      Key: getS3DbWritersKey(databaseId, bundleSeqNo),
+      Key: writersKey,
       Body: writersString
     }
     await setup.s3().upload(dbWritersParams).promise()
+
+    // Write-through to local disk cache only AFTER S3 upload succeeds (fail-open)
+    const writersBuffer = writersString !== undefined ? Buffer.from(String(writersString), 'utf8') : Buffer.alloc(0)
+    await diskCache.put(diskCache.NAMESPACES.DB_STATES, writersKey, writersBuffer)
 
     const bundleParams = {
       TableName: setup.databaseTableName,
@@ -1351,6 +1600,12 @@ exports.completeBundleUpload = async function (userId, connectionId, databaseId,
     await ddbClient.update(bundleParams).promise()
 
     logger.child(logChildObject).info('Completed bundling database')
+
+    // Best-effort async cleanup of superseded bundles older than grace period
+    cleanupSupersededBundles(databaseId).catch(err => {
+      logger.child({ databaseId, bundleSeqNo, err }).warn('Async superseded bundle cleanup failed')
+    })
+
     return responseBuilder.successResponse({})
   } catch (e) {
     logChildObject.err = e
@@ -1368,12 +1623,19 @@ exports.getBundleWriters = async function (databaseId, bundleSeqNo) {
   }
 
   try {
+    const writersKey = getS3DbWritersKey(databaseId, bundleSeqNo)
+    const cached = await diskCache.get(diskCache.NAMESPACES.DB_STATES, writersKey)
+    if (cached !== null) {
+      return cached.toString('utf8')
+    }
+
     const writersParams = {
       Bucket: setup.getDbStatesBucketName(),
-      Key: getS3DbWritersKey(databaseId, bundleSeqNo)
+      Key: writersKey
     }
 
     const writersObject = await setup.s3().getObject(writersParams).promise()
+    await diskCache.put(diskCache.NAMESPACES.DB_STATES, writersKey, writersObject.Body)
     return writersObject.Body.toString()
   } catch (e) {
     throw new Error(`Failed to get bundle writers with ${e}`)
@@ -1384,12 +1646,25 @@ exports.getBundleChunk = async function (databaseId, bundleSeqNo, bundleId, chun
   if (!bundleSeqNo) throw new Error(`Missing bundle sequence number`)
 
   try {
+    const chunkKey = getS3DbStateChunkKey(databaseId, bundleSeqNo, bundleId, chunkNo)
+    const cached = await diskCache.get(diskCache.NAMESPACES.DB_STATES, chunkKey)
+    if (cached !== null) {
+      if (cached.byteLength > 0 && cached.byteLength % 2 === 0) {
+        const aligned = cached.byteOffset % 2 === 0 ? cached : Buffer.from(cached)
+        return arrayBufferToString(bufferToUint16Array(aligned))
+      }
+      logger.child({ databaseId, bundleSeqNo, bundleId, chunkNo, byteLength: cached.byteLength })
+        .warn('Corrupt bundle chunk in disk cache; removing and falling back to S3')
+      await diskCache.del(diskCache.NAMESPACES.DB_STATES, chunkKey)
+    }
+
     const params = {
       Bucket: setup.getDbStatesBucketName(),
-      Key: getS3DbStateChunkKey(databaseId, bundleSeqNo, bundleId, chunkNo)
+      Key: chunkKey
     }
 
     const bundleChunkObject = await setup.s3().getObject(params).promise()
+    await diskCache.put(diskCache.NAMESPACES.DB_STATES, chunkKey, bundleChunkObject.Body)
 
     // conversion to Uint16Array before converting to string ensures string encoding
     // takes up same number of bytes as array buffer
@@ -1458,19 +1733,25 @@ const uploadFileChunk = async function (logChildObject, userId, connectionId, da
 
   _validateFileUpload(userId, connectionId, databaseId, fileId)
 
+  const fileKey = getS3FileChunkKey(databaseId, fileId, chunkNumber)
+  const fileChunkBody = Buffer.concat([
+    // necessary multi-step type conversion to maintain size of array buffer
+    new Uint8Array(new Uint16Array(stringToArrayBuffer(chunkEncryptionKey))),
+    new Uint8Array(new Uint16Array(stringToArrayBuffer(chunk)))
+  ])
+
   const fileChunkParams = {
     Bucket: setup.getFilesBucketName(),
-    Key: getS3FileChunkKey(databaseId, fileId, chunkNumber),
-    Body: Buffer.concat([
-      // necessary multi-step type conversion to maintain size of array buffer
-      new Uint8Array(new Uint16Array(stringToArrayBuffer(chunkEncryptionKey))),
-      new Uint8Array(new Uint16Array(stringToArrayBuffer(chunk)))
-    ])
+    Key: fileKey,
+    Body: fileChunkBody
   }
 
   logger.child(logChildObject).info('Uploading file chunk')
   const s3 = setup.s3()
   await s3.upload(fileChunkParams).promise()
+
+  // Write-through to local disk cache only AFTER S3 upload succeeds (fail-open)
+  await diskCache.put(diskCache.NAMESPACES.FILES, fileKey, fileChunkBody)
 
   return fileId
 }
@@ -1515,16 +1796,30 @@ const getChunk = async function (userId, connectionId, databaseId, fileId, chunk
     throw { status: statusCodes['Bad Request'], error: { message: 'Database not open' } }
   }
 
-  const params = {
-    Bucket: setup.getFilesBucketName(),
-    Key: getS3FileChunkKey(databaseId, fileId, chunkNumber),
-  }
-  const s3 = setup.s3()
-  const result = await s3.getObject(params).promise()
-
   const CHUNK_ENCRYPTION_KEY_BYTE_LENGTH = 60
-  const chunkEncryptionKeyBuffer = result.Body.slice(0, CHUNK_ENCRYPTION_KEY_BYTE_LENGTH)
-  const chunkBuffer = result.Body.slice(CHUNK_ENCRYPTION_KEY_BYTE_LENGTH)
+  const fileKey = getS3FileChunkKey(databaseId, fileId, chunkNumber)
+  let bodyBuffer = await diskCache.get(diskCache.NAMESPACES.FILES, fileKey)
+
+  if (bodyBuffer !== null && bodyBuffer.length < CHUNK_ENCRYPTION_KEY_BYTE_LENGTH) {
+    logger.child({ databaseId, fileId, chunkNumber, byteLength: bodyBuffer.length })
+      .warn('Corrupt file chunk in disk cache; removing and falling back to S3')
+    await diskCache.del(diskCache.NAMESPACES.FILES, fileKey)
+    bodyBuffer = null
+  }
+
+  if (bodyBuffer === null) {
+    const params = {
+      Bucket: setup.getFilesBucketName(),
+      Key: fileKey,
+    }
+    const s3 = setup.s3()
+    const result = await s3.getObject(params).promise()
+    bodyBuffer = result.Body
+    await diskCache.put(diskCache.NAMESPACES.FILES, fileKey, bodyBuffer)
+  }
+
+  const chunkEncryptionKeyBuffer = bodyBuffer.slice(0, CHUNK_ENCRYPTION_KEY_BYTE_LENGTH)
+  const chunkBuffer = bodyBuffer.slice(CHUNK_ENCRYPTION_KEY_BYTE_LENGTH)
 
   return {
     // reverse multi-step type conversion done at upload
