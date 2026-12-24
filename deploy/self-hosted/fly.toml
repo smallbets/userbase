@@ -1,0 +1,40 @@
+# Fly.io self-hosted Userbase configuration
+# 1. Create a persistent volume (single machine only for SQLite):
+#      fly volumes create userbase_data --size 10 --region iad
+# 2. Deploy from the repository root:
+#      fly deploy -c deploy/self-hosted/fly.toml .
+
+app = "userbase-self-hosted"
+primary_region = "iad"
+
+[build]
+  dockerfile = "deploy/self-hosted/Dockerfile"
+
+[env]
+  PORT = "8080"
+  USERBASE_SELF_HOSTED = "1"
+  USERBASE_STORAGE_BACKEND = "sqlite"
+  USERBASE_SQLITE_PATH = "/data/userbase.db"
+
+[mounts]
+  source = "userbase_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+    method = "GET"
+    path = "/ping"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

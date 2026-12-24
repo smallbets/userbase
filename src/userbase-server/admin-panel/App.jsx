@@ -15,6 +15,15 @@ export default class App extends Component {
       mode: undefined,
       signedIn: undefined,
       admin: {},
+      serverConfig: {
+        selfHosted: false,
+        storageBackend: 'aws',
+        allowAdminSignup: true,
+        exportEnabled: false,
+        backupEnabled: false,
+        stripeEnabled: true,
+        emailConfigured: true,
+      },
       mobileMenuOpen: false,
       loadingAdmin: true,
       errorGettingAdmin: false,
@@ -29,7 +38,11 @@ export default class App extends Component {
 
   async componentDidMount() {
     window.addEventListener('hashchange', this.handleReadHash, false)
-    const signedIn = await this.handleReadHash()
+
+    const serverConfig = await adminLogic.getServerConfig()
+    this.setState({ serverConfig })
+
+    const signedIn = await this.handleReadHash(serverConfig)
 
     let admin
     if (signedIn) {
@@ -37,8 +50,10 @@ export default class App extends Component {
         admin = await adminLogic.getAdminAccount()
 
         if (
-          admin.paymentStatus === 'past_due' || admin.paymentStatus === 'incomplete' ||
-          admin.storageSubscriptionStatus === 'past_due' || admin.storageSubscriptionStatus === 'incomplete'
+          !serverConfig.selfHosted && (
+            admin.paymentStatus === 'past_due' || admin.paymentStatus === 'incomplete' ||
+            admin.storageSubscriptionStatus === 'past_due' || admin.storageSubscriptionStatus === 'incomplete'
+          )
         ) {
           window.alert('Please update your payment method!')
         }
@@ -48,7 +63,7 @@ export default class App extends Component {
       }
     }
 
-    this.setState({ admin: { ...this.state.admin, ...admin }, loadingAdmin: false })
+    this.setState({ admin: { ...this.state.admin, ...admin, selfHosted: serverConfig.selfHosted || (admin && admin.selfHosted) }, loadingAdmin: false })
   }
 
   componentWillUnmount() {
@@ -96,7 +111,10 @@ export default class App extends Component {
     }
   }
 
-  async handleReadHash() {
+  async handleReadHash(configOverride) {
+    const serverConfig = (configOverride && typeof configOverride.allowAdminSignup === 'boolean')
+      ? configOverride
+      : this.state.serverConfig
     const sessionJson = localStorage.getItem('adminSession')
     const session = sessionJson && JSON.parse(sessionJson)
     const signedIn = session && session.signedIn
@@ -125,6 +143,15 @@ export default class App extends Component {
 
     switch (hashRoute) {
       case 'create-admin':
+        if (signedIn) {
+          window.location.hash = ''
+        } else if (serverConfig && serverConfig.allowAdminSignup === false) {
+          window.location.hash = 'sign-in'
+        } else {
+          this.setState({ mode: hashRoute, ...updatedState })
+        }
+        break
+
       case 'sign-in':
         signedIn
           ? window.location.hash = ''
@@ -168,7 +195,7 @@ export default class App extends Component {
         } else {
           signedIn
             ? this.setState({ mode: 'dashboard', ...updatedState })
-            : window.location.hash = session ? 'sign-in' : 'create-admin'
+            : window.location.hash = (session || (serverConfig && serverConfig.allowAdminSignup === false)) ? 'sign-in' : 'create-admin'
         }
     }
 
@@ -185,6 +212,7 @@ export default class App extends Component {
       mode,
       signedIn,
       admin,
+      serverConfig,
       mobileMenuOpen,
       loadingAdmin,
       errorGettingAdmin,
@@ -247,6 +275,7 @@ export default class App extends Component {
                     key='create-admin'
                     placeholderEmail=''
                     handleUpdateAccount={this.handleUpdateAccount}
+                    serverConfig={serverConfig}
                     upgrade={upgrade}
                     enablePayments={enablePayments}
                     enableStoragePlan100Gb={enableStoragePlan100Gb}
@@ -259,6 +288,7 @@ export default class App extends Component {
                     key='sign-in'
                     placeholderEmail={admin.email}
                     handleUpdateAccount={this.handleUpdateAccount}
+                    serverConfig={serverConfig}
                     upgrade={upgrade}
                     enablePayments={enablePayments}
                     enableStoragePlan100Gb={enableStoragePlan100Gb}
@@ -274,6 +304,7 @@ export default class App extends Component {
                   return <AppUsersTable
                     appName={decodeURIComponent(window.location.hash.substring(5))}
                     admin={admin}
+                    serverConfig={serverConfig}
                     key={window.location.hash} // re-renders on hash change
                   />
 
@@ -285,6 +316,7 @@ export default class App extends Component {
                     enableStoragePlan1Tb={enableStoragePlan1Tb}
                     handleUpdateAccount={this.handleUpdateAccount}
                     admin={admin}
+                    serverConfig={serverConfig}
                   />
 
                 default:
