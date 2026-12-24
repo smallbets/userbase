@@ -5,7 +5,7 @@ import db from './db'
 import logger from './logger'
 import { estimateSizeOfDdbItem, clientCanReadAndWriteBundleChunks } from './utils'
 import statusCodes from './statusCodes'
-import { getUserByUserId } from './user'
+import { getUserMetadataByUserId } from './user'
 
 const SECONDS_BEFORE_ROLLBACK_GAP_TRIGGERED = 30 * 1000
 const TRANSACTION_SIZE_BUNDLE_TRIGGER = 1024 * 50 // 50 KB
@@ -273,7 +273,7 @@ class Connection {
 
     if (database.attribution) {
       // get all the users
-      const users = await Promise.all([...writerUserIds].map(getUserByUserId))
+      const users = await Promise.all([...writerUserIds].map(getUserMetadataByUserId))
 
       const userIds = {}
 

@@ -4,6 +4,7 @@ import logger from './logger'
 import crypto from './crypto'
 import peers from './peers'
 import nightly from './nightly'
+import connection from './connection'
 
 let awsAccountId
 let initialized = false
@@ -130,8 +131,10 @@ exports.init = async function (userbaseConfig) {
   logger.info('Default AWS region: ' + defaultRegion)
   aws.config.update({ region: defaultRegion })
 
+  const httpsHttpOptions = { agent: connection.httpsAgent }
+
   // get the AWS account id
-  const accountInfo = await (new aws.STS({ apiVersion: '2011-06-15' })).getCallerIdentity({}).promise()
+  const accountInfo = await (new aws.STS({ apiVersion: '2011-06-15', httpOptions: httpsHttpOptions })).getCallerIdentity({}).promise()
   awsAccountId = accountInfo.Account
   logger.info(`Running as Account ID: ${awsAccountId}`)
 
@@ -151,7 +154,7 @@ exports.init = async function (userbaseConfig) {
 }
 
 async function setupDdb() {
-  const ddb = new aws.DynamoDB({ apiVersion: '2012-08-10' })
+  const ddb = new aws.DynamoDB({ apiVersion: '2012-08-10', httpOptions: { agent: connection.httpsAgent } })
 
   // the admin table holds a record per admin account
   const adminTableParams = {
@@ -429,7 +432,7 @@ async function setupDdb() {
 }
 
 async function setupS3() {
-  s3 = new aws.S3({ apiVersion: '2006-03-01' })
+  s3 = new aws.S3({ apiVersion: '2006-03-01', httpOptions: { agent: connection.httpsAgent } })
 
   // holds database's encrypted states
   const dbStatesBucketParams = {
@@ -523,7 +526,7 @@ async function createBucket(s3, params) {
 
 async function setupSM() {
   logger.info('Setting environment variables from secrets manager')
-  sm = new aws.SecretsManager()
+  sm = new aws.SecretsManager({ httpOptions: { agent: connection.httpsAgent } })
 
   const secrets = await getSecrets()
 
@@ -580,7 +583,7 @@ async function updateSecrets(secrets, secretKeyName, secretValue) {
 
 async function setupSes() {
   logger.info('Setting up SES')
-  ses = new aws.SES()
+  ses = new aws.SES({ httpOptions: { agent: connection.httpsAgent } })
 }
 
 async function sendEmail(to, subject, body) {
@@ -615,7 +618,7 @@ async function setupEc2PeerDiscovery() {
 
   const thisInstanceId = await thisEc2InstanceId()
   if (thisInstanceId) {
-    const ec2 = new aws.EC2({ apiVersion: '2016-11-15' })
+    const ec2 = new aws.EC2({ apiVersion: '2016-11-15', httpOptions: { agent: connection.httpsAgent } })
 
     // get the stack name used for all EC2's in the same scaling group
     const stackName = (await ec2.describeTags({

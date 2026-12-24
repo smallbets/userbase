@@ -53,6 +53,7 @@
     "lint": "eslint .",
     "test:setup": "npm run build:userbase-js:script && npm run watch:server",
     "test": "npx cypress open & npm run test:setup",
+    "test:server": "babel-node --presets @babel/preset-env test/userbase-server/dynamodb-optimization.test.js",
     "test:concurrency": "npm run build:userbase-js:script && sh ./test/start.sh"
   },
   "repository": "https://github.com/encrypted-dev/userbase",

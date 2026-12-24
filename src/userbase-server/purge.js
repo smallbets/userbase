@@ -7,6 +7,7 @@ import userController from './user'
 import appController from './app'
 import adminController from './admin'
 import stripe from './stripe'
+import cache from './cache'
 import { wait } from './utils'
 
 const MS_IN_AN_HOUR = 60 * 60 * 1000
@@ -50,7 +51,13 @@ const permanentDeleteDeletedItems = async (items, closeConnectedClients, permane
 }
 
 const scanForDeleted = async (TableName, closeConnectedClients, permanentDelete) => {
-  const params = { TableName }
+  const params = {
+    TableName,
+    FilterExpression: 'attribute_exists(#deleted)',
+    ExpressionAttributeNames: {
+      '#deleted': 'deleted',
+    },
+  }
   const ddbQuery = (params) => connection.ddbClient().scan(params).promise()
   const action = (items) => permanentDeleteDeletedItems(items, closeConnectedClients, permanentDelete)
   await ddbWhileLoop(params, ddbQuery, action)
@@ -107,6 +114,7 @@ const removeUserDb = async (userDb) => {
     }
   }
   await connection.ddbClient().delete(params).promise()
+  cache.invalidateUserDatabase(userDb['user-id'], userDb['database-id'])
 }
 
 const purgeDatabase = async (userDb) => {
@@ -115,13 +123,15 @@ const purgeDatabase = async (userDb) => {
     TableName: setup.userDatabaseTableName,
     IndexName: setup.userDatabaseIdIndex,
     KeyConditionExpression: '#databaseId = :databaseId',
+    ProjectionExpression: '#userId, #dbNameHash, #databaseId',
     ExpressionAttributeNames: {
       '#databaseId': 'database-id',
+      '#userId': 'user-id',
+      '#dbNameHash': 'database-name-hash',
     },
     ExpressionAttributeValues: {
       ':databaseId': userDb['database-id'],
     },
-    Select: 'ALL_ATTRIBUTES'
   }
 
   const ddbQuery = (allUserDatabasesParams) => connection.ddbClient().query(allUserDatabasesParams).promise()
@@ -136,6 +146,8 @@ const purgeDatabase = async (userDb) => {
     }
   }
   await connection.ddbClient().delete(deleteDatabaseParams).promise()
+  cache.invalidateDatabase(userDb['database-id'])
+  cache.invalidateAllUserDatabasesForDb(userDb['database-id'])
 }
 
 const removeS3Objects = async (bucketName, prefix) => {
@@ -185,7 +197,7 @@ const purgeTransactions = async (userDb) => {
   const logChildObject = { userId: userDb['user-id'], databaseId: userDb['database-id'] }
 
   // if user is not owner of db, just delete userDb and move on
-  const database = await dbController.findDatabaseByDatabaseId(userDb['database-id'])
+  const database = await dbController.getDatabaseMetadataById(userDb['database-id'])
   if (database && userDb['user-id'] !== database['owner-id']) {
     logger.child(logChildObject).info('Purging user database')
     await removeUserDb(userDb)
@@ -198,8 +210,10 @@ const purgeTransactions = async (userDb) => {
   const params = {
     TableName: setup.transactionsTableName,
     KeyConditionExpression: '#dbId = :dbId',
+    ProjectionExpression: '#dbId, #seqNo',
     ExpressionAttributeNames: {
       '#dbId': 'database-id',
+      '#seqNo': 'sequence-no',
     },
     ExpressionAttributeValues: {
       ':dbId': userDb['database-id']
@@ -274,9 +288,11 @@ const deleteUserFromUsersTable = async (user) => {
         ':userId': user['user-id']
       }
     }).promise()
+    cache.invalidateUser({ userId: user['user-id'], appId: user['app-id'], username: user['username'] })
   } catch (e) {
     // if a new user with the same username was created, safe to continue without deleting it
     if (e.name !== 'ConditionalCheckFailedException') throw e
+    cache.invalidateUser({ userId: user['user-id'] })
   }
 }
 
@@ -289,8 +305,11 @@ const purgeUser = async (user, _adminId = undefined, _admin = undefined) => {
   const params = {
     TableName: setup.userDatabaseTableName,
     KeyConditionExpression: '#userId = :userId',
+    ProjectionExpression: '#userId, #dbNameHash, #dbId',
     ExpressionAttributeNames: {
       '#userId': 'user-id',
+      '#dbNameHash': 'database-name-hash',
+      '#dbId': 'database-id',
     },
     ExpressionAttributeValues: {
       ':userId': user['user-id']
@@ -371,8 +390,10 @@ const purgeDomainWhitelist = async (app) => {
   const params = {
     TableName: setup.domainWhitelistTableName,
     KeyConditionExpression: '#appId = :appId',
+    ProjectionExpression: '#appId, #domain',
     ExpressionAttributeNames: {
-      '#appId': 'app-id'
+      '#appId': 'app-id',
+      '#domain': 'domain',
     },
     ExpressionAttributeValues: {
       ':appId': app['app-id']
@@ -390,8 +411,14 @@ const purgeAppUsers = async (app, _admin) => {
     TableName: setup.usersTableName,
     IndexName: setup.appIdIndex,
     KeyConditionExpression: '#appId = :appId',
+    ProjectionExpression: '#userId, #appId, #username, #deleted, #prodStripeCustomerId, #testStripeCustomerId',
     ExpressionAttributeNames: {
-      '#appId': 'app-id'
+      '#appId': 'app-id',
+      '#userId': 'user-id',
+      '#username': 'username',
+      '#deleted': 'deleted',
+      '#prodStripeCustomerId': 'prod-stripe-customer-id',
+      '#testStripeCustomerId': 'test-stripe-customer-id',
     },
     ExpressionAttributeValues: {
       ':appId': app['app-id']
@@ -446,8 +473,10 @@ const purgeAccessTokens = async (admin) => {
   const params = {
     TableName: setup.adminAccessTokensTableName,
     KeyConditionExpression: '#adminId = :adminId',
+    ProjectionExpression: '#adminId, #label',
     ExpressionAttributeNames: {
-      '#adminId': 'admin-id'
+      '#adminId': 'admin-id',
+      '#label': 'label',
     },
     ExpressionAttributeValues: {
       ':adminId': admin['admin-id']
@@ -465,8 +494,13 @@ const purgeApps = async (admin) => {
   const params = {
     TableName: setup.appsTableName,
     KeyConditionExpression: '#adminId = :adminId',
+    ProjectionExpression: '#userId, #appId, #adminId, #appName, #deleted',
     ExpressionAttributeNames: {
-      '#adminId': 'admin-id'
+      '#userId': 'user-id',
+      '#appId': 'app-id',
+      '#adminId': 'admin-id',
+      '#appName': 'app-name',
+      '#deleted': 'deleted',
     },
     ExpressionAttributeValues: {
       ':adminId': admin['admin-id']

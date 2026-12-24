@@ -17,6 +17,88 @@ import adminController from './admin'
 import stripe from './stripe'
 import connections from './ws'
 import peers from './peers'
+import cache from './cache'
+
+const USER_METADATA_PROJECTION = {
+  ProjectionExpression: '#userId, #username, #appId, #deleted, #ecdsaPublicKey, #rotatedKeys',
+  ExpressionAttributeNames: {
+    '#userId': 'user-id',
+    '#username': 'username',
+    '#appId': 'app-id',
+    '#deleted': 'deleted',
+    '#ecdsaPublicKey': 'ecdsa-public-key',
+    '#rotatedKeys': 'rotated-keys',
+  },
+}
+exports.USER_METADATA_PROJECTION = USER_METADATA_PROJECTION
+
+const USER_ADMIN_RESULT_PROJECTION = {
+  ProjectionExpression: [
+    '#username',
+    '#userId',
+    '#appId',
+    '#creationDate',
+    '#size',
+    '#email',
+    '#profile',
+    '#protectedProfile',
+    '#deleted',
+    '#testStripeCustomerId',
+    '#testSubscriptionStatus',
+    '#testCancelSubscriptionAt',
+    '#testSubscriptionId',
+    '#testSubscriptionPlanId',
+    '#prodStripeCustomerId',
+    '#prodSubscriptionStatus',
+    '#prodCancelSubscriptionAt',
+    '#prodSubscriptionId',
+    '#prodSubscriptionPlanId',
+  ].join(', '),
+  ExpressionAttributeNames: {
+    '#username': 'username',
+    '#userId': 'user-id',
+    '#appId': 'app-id',
+    '#creationDate': 'creation-date',
+    '#size': 'size',
+    '#email': 'email',
+    '#profile': 'profile',
+    '#protectedProfile': 'protected-profile',
+    '#deleted': 'deleted',
+    '#testStripeCustomerId': 'test-stripe-customer-id',
+    '#testSubscriptionStatus': 'test-subscription-status',
+    '#testCancelSubscriptionAt': 'test-cancel-subscription-at',
+    '#testSubscriptionId': 'test-subscription-id',
+    '#testSubscriptionPlanId': 'test-subscription-plan-id',
+    '#prodStripeCustomerId': 'prod-stripe-customer-id',
+    '#prodSubscriptionStatus': 'prod-subscription-status',
+    '#prodCancelSubscriptionAt': 'prod-cancel-subscription-at',
+    '#prodSubscriptionId': 'prod-subscription-id',
+    '#prodSubscriptionPlanId': 'prod-subscription-plan-id',
+  },
+}
+exports.USER_ADMIN_RESULT_PROJECTION = USER_ADMIN_RESULT_PROJECTION
+
+const USER_PASSWORD_SALTS_PROJECTION = {
+  ProjectionExpression: '#userId, #deleted, #passwordSalt, #passwordTokenSalt',
+  ExpressionAttributeNames: {
+    '#userId': 'user-id',
+    '#deleted': 'deleted',
+    '#passwordSalt': 'password-salt',
+    '#passwordTokenSalt': 'password-token-salt',
+  },
+}
+exports.USER_PASSWORD_SALTS_PROJECTION = USER_PASSWORD_SALTS_PROJECTION
+
+const USER_PUBLIC_KEY_PROJECTION = {
+  ProjectionExpression: '#userId, #ecdhPublicKey, #signedEcdhPublicKey, #ecdsaPublicKey',
+  ExpressionAttributeNames: {
+    '#userId': 'user-id',
+    '#ecdhPublicKey': 'ecdh-public-key',
+    '#signedEcdhPublicKey': 'signed-ecdh-public-key',
+    '#ecdsaPublicKey': 'ecdsa-public-key',
+  },
+}
+exports.USER_PUBLIC_KEY_PROJECTION = USER_PUBLIC_KEY_PROJECTION
 
 // source: https://github.com/OWASP/CheatSheetSeries/blob/master/cheatsheets/Session_Management_Cheat_Sheet.md#session-id-length
 const ACCEPTABLE_RANDOM_BYTES_FOR_SAFE_SESSION_ID = 16
@@ -530,6 +612,7 @@ exports.signUp = async function (req, res) {
     try {
       const ddbClient = connection.ddbClient()
       await ddbClient.put(params).promise()
+      cache.invalidateUser({ userId, appId, username: username.toLowerCase() })
     } catch (e) {
       if (e.name === 'ConditionalCheckFailedException') {
         throw {
@@ -757,7 +840,7 @@ exports.verifyAuthToken = async function (req, res) {
     }
 
     const [user, app] = await Promise.all([
-      getUserByUserId(session['user-id']),
+      getUserMetadataByUserId(session['user-id']),
       appController.getAppByAppId(session['app-id'])
     ])
 
@@ -978,6 +1061,7 @@ const _saveEcKeyData = async function (userId, appId, username, ecKeyData) {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(updateUserParams).promise()
+  cache.invalidateUser({ userId, appId, username })
 }
 
 const userSavedSeed = async function (userId, appId, username, ecdsaPublicKey, dhPublicKey) {
@@ -1083,7 +1167,7 @@ exports.validateKey = async function (validationMessage, userProvidedValidationM
 
 exports.getPasswordSaltsByUserId = async function (userId) {
   try {
-    const user = await getUserByUserId(userId)
+    const user = await getUserByUserId(userId, USER_PASSWORD_SALTS_PROJECTION)
     if (!user || user['deleted']) return responseBuilder.errorResponse(
       statusCodes['Not Found'],
       'User not found'
@@ -1149,7 +1233,7 @@ exports.getPasswordSaltsController = async function (req, res) {
       logChildObject.adminId = admin['admin-id']
     }
 
-    const user = await getUser(appId, username.toLowerCase())
+    const user = await getUser(appId, username.toLowerCase(), USER_PASSWORD_SALTS_PROJECTION)
 
     // return salts even if user is deleted
     if (!user) {
@@ -1333,18 +1417,24 @@ exports.signOut = async function (sessionId) {
   }
 }
 
-async function getUserByUserId(userId) {
+async function getUserByUserId(userId, projection) {
   const params = {
     TableName: setup.usersTableName,
     IndexName: setup.userIdIndex,
     KeyConditionExpression: '#userId = :userId',
     ExpressionAttributeNames: {
-      '#userId': 'user-id'
+      '#userId': 'user-id',
+      ...(projection ? projection.ExpressionAttributeNames : {}),
     },
     ExpressionAttributeValues: {
       ':userId': userId
     },
-    Select: 'ALL_ATTRIBUTES'
+  }
+
+  if (projection) {
+    params.ProjectionExpression = projection.ProjectionExpression
+  } else {
+    params.Select = 'ALL_ATTRIBUTES'
   }
 
   const ddbClient = connection.ddbClient()
@@ -1361,6 +1451,49 @@ async function getUserByUserId(userId) {
   return userResponse.Items[0]
 }
 exports.getUserByUserId = getUserByUserId
+
+async function getUserMetadataByUserId(userId) {
+  const cached = cache.userMetadataById.get(userId)
+  if (cached !== undefined) return cached
+
+  const verById = cache.userMetadataById.getVersion()
+  const verByUsername = cache.userMetadataByAppAndUsername.getVersion()
+
+  const user = await getUserByUserId(userId, USER_METADATA_PROJECTION)
+  if (user) {
+    cache.userMetadataById.setIfUnchanged(userId, user, verById)
+    if (user['app-id'] && user['username']) {
+      cache.userMetadataByAppAndUsername.setIfUnchanged(
+        cache.makeUsernameKey(user['app-id'], user['username']),
+        user,
+        verByUsername
+      )
+    }
+  }
+
+  return user
+}
+exports.getUserMetadataByUserId = getUserMetadataByUserId
+
+async function getUserMetadataByUsername(appId, username) {
+  const key = cache.makeUsernameKey(appId, username)
+  const cached = cache.userMetadataByAppAndUsername.get(key)
+  if (cached !== undefined) return cached
+
+  const verByUsername = cache.userMetadataByAppAndUsername.getVersion()
+  const verById = cache.userMetadataById.getVersion()
+
+  const user = await getUser(appId, username, USER_METADATA_PROJECTION)
+  if (user) {
+    cache.userMetadataByAppAndUsername.setIfUnchanged(key, user, verByUsername)
+    if (user['user-id']) {
+      cache.userMetadataById.setIfUnchanged(user['user-id'], user, verById)
+    }
+  }
+
+  return user
+}
+exports.getUserMetadataByUsername = getUserMetadataByUsername
 
 const buildUserResult = (user, app, admin) => {
   const result = {
@@ -1403,7 +1536,7 @@ const buildUserResult = (user, app, admin) => {
 exports.buildUserResult = buildUserResult
 
 const adminGetUser = async (userId, adminId, logChildObject) => {
-  const user = await getUserByUserId(userId)
+  const user = await getUserByUserId(userId, USER_ADMIN_RESULT_PROJECTION)
 
   // allow return of deleted users
   if (!user) throw { status: statusCodes['Not Found'], error: { message: 'User not found.' } }
@@ -1559,7 +1692,7 @@ exports.getPublicKey = async function (req, res) {
     logChildObject = { appId, username, req: trimReq(req) }
     logger.child(logChildObject).info('Getting public key')
 
-    const user = await getUser(appId, username)
+    const user = await getUser(appId, username, USER_PUBLIC_KEY_PROJECTION)
 
     if (!user) throw {
       status: statusCodes['Not Found'],
@@ -1715,6 +1848,7 @@ const _updateUserExcludingUsernameUpdate = async (user, userId, passwordToken, p
     const ddbClient = connection.ddbClient()
     const result = await ddbClient.update(updateUserParams).promise()
     const updatedUser = result.Attributes
+    cache.invalidateUser({ userId, appId: user['app-id'], username: user['username'] })
     return updatedUser
   } catch (e) {
     if (e.name === 'ConditionalCheckFailedException') {
@@ -1809,6 +1943,12 @@ const _updateUserIncludingUsernameUpdate = async (oldUser, userId, passwordToken
   try {
     const ddbClient = connection.ddbClient()
     await ddbClient.transactWrite(params).promise()
+    cache.invalidateUser({
+      userId,
+      appId: oldUser['app-id'],
+      username: username.toLowerCase(),
+      previousUsername: oldUser['username'],
+    })
     return updatedUser
   } catch (e) {
     if (e.message.includes('[ConditionalCheckFailed')) {
@@ -1932,6 +2072,7 @@ const deleteUser = async (user, stripeAccountId) => {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateUser({ userId: user['user-id'], appId: user['app-id'], username: user['username'] })
 }
 exports.deleteUser = deleteUser
 
@@ -2047,13 +2188,18 @@ exports.updateProtectedProfile = async function (req, res) {
   }
 }
 
-const getUser = async function (appId, username) {
+const getUser = async function (appId, username, projection) {
   const userParams = {
     TableName: setup.usersTableName,
     Key: {
       'app-id': appId,
       username
     }
+  }
+
+  if (projection) {
+    userParams.ProjectionExpression = projection.ProjectionExpression
+    userParams.ExpressionAttributeNames = projection.ExpressionAttributeNames
   }
 
   const ddbClient = connection.ddbClient()
@@ -2298,6 +2444,7 @@ exports.permanentDelete = async function (user) {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.transactWrite(transactionParams).promise()
+  cache.invalidateUser({ userId, appId, username })
 
   logger.child(logChildObject).info('Deleted user permanently')
 }

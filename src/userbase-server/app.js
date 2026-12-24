@@ -324,9 +324,8 @@ exports.listAppUsers = async function (req, res) {
       TableName: setup.usersTableName,
       IndexName: setup.appIdIndex,
       KeyConditionExpression: '#appId = :appId',
-      ExpressionAttributeNames: {
-        '#appId': 'app-id'
-      },
+      ProjectionExpression: userController.USER_ADMIN_RESULT_PROJECTION.ProjectionExpression,
+      ExpressionAttributeNames: userController.USER_ADMIN_RESULT_PROJECTION.ExpressionAttributeNames,
       ExpressionAttributeValues: {
         ':appId': app['app-id']
       }
@@ -384,9 +383,8 @@ const _getUsersQuery = async function (appId, lastEvaluatedKey) {
     TableName: setup.usersTableName,
     IndexName: setup.appIdIndex,
     KeyConditionExpression: '#appId = :appId',
-    ExpressionAttributeNames: {
-      '#appId': 'app-id'
-    },
+    ProjectionExpression: userController.USER_ADMIN_RESULT_PROJECTION.ProjectionExpression,
+    ExpressionAttributeNames: userController.USER_ADMIN_RESULT_PROJECTION.ExpressionAttributeNames,
     ExpressionAttributeValues: {
       ':appId': appId
     }
@@ -1267,6 +1265,7 @@ const _usingDomainWhitelist = async function (appId) {
   const params = {
     TableName: setup.domainWhitelistTableName,
     Limit: '1',
+    Select: 'COUNT',
     KeyConditionExpression: '#appId = :appId',
     ExpressionAttributeValues: {
       ':appId': appId,
@@ -1278,7 +1277,7 @@ const _usingDomainWhitelist = async function (appId) {
 
   const ddbClient = connection.ddbClient()
   const domainWhitelistResponse = await ddbClient.query(params).promise()
-  return domainWhitelistResponse.Items.length > 0
+  return domainWhitelistResponse.Count > 0
 }
 
 exports.validateOrigin = async function (appId, origin) {
