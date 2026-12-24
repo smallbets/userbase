@@ -5,11 +5,17 @@ Run a complete, AWS-free Userbase server in a single Docker container backed by 
 ## Quick Start (Docker Compose + Automatic HTTPS via Caddy)
 
 1. Point a DNS `A` / `AAAA` record (for example, `userbase.yourdomain.com`) to your server.
-2. Copy `docker-compose.yml` and `Caddyfile` from this directory, and set `USERBASE_DOMAIN`:
+2. From `deploy/self-hosted/` in this repository, set `USERBASE_DOMAIN` and start the stack:
 
 ```bash
 export USERBASE_DOMAIN=userbase.yourdomain.com
 docker compose up -d --build
+```
+
+Or build the standalone image directly from the repository root:
+
+```bash
+docker build -f deploy/self-hosted/Dockerfile -t userbase-self-hosted .
 ```
 
 3. Visit `https://userbase.yourdomain.com/` to open the Admin Panel.
@@ -71,7 +77,7 @@ If you load Userbase via `<script>` tag, your self-hosted server also serves the
 | Platform | Config file | Notes |
 | --- | --- | --- |
 | **VPS / Hetzner / DigitalOcean** | `docker-compose.yml` + `Caddyfile` | Auto-TLS via Caddy, persistent named volume `userbase_data:/data` |
-| **Fly.io** | `fly.toml` | Create volume first: `fly volumes create userbase_data --size 10`, then `fly deploy -c deploy/self-hosted/fly.toml` |
+| **Fly.io** | `fly.toml` | Create volume first: `fly volumes create userbase_data --size 10`, then `fly deploy -c deploy/self-hosted/fly.toml .` from repo root |
 | **Render** | `render.yaml` | Single web service with a persistent disk mounted at `/data` (must be single-instance) |
 | **Railway** | `railway.json` | Attach a Railway Volume mounted at `/data` |
 

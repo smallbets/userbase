@@ -3,6 +3,8 @@
 # =============================================================================
 # Stage 1: Build userbase-js UMD bundle, Admin Panel, and transpiled server
 # Supports both linux/amd64 and linux/arm64 on Node 20 LTS.
+# Build from the repository root:
+#   docker build -f deploy/self-hosted/Dockerfile -t userbase-self-hosted .
 # =============================================================================
 FROM node:20-bookworm-slim AS builder
 
@@ -17,17 +19,17 @@ WORKDIR /build
 
 # Install root devDependencies (Babel, Webpack, etc.) without running postinstall
 COPY package.json package-lock.json ./
-RUN RUNNING_ENV=CI npm install --no-audit --no-fund
+RUN RUNNING_ENV=CI npm ci --no-audit --no-fund
 
 # Build userbase-js UMD bundle (/sdk/2/userbase.js)
 COPY src/userbase-js/package.json src/userbase-js/package-lock.json ./src/userbase-js/
-RUN cd src/userbase-js && npm install --no-audit --no-fund
+RUN cd src/userbase-js && npm ci --no-audit --no-fund
 COPY src/userbase-js ./src/userbase-js
 RUN cd src/userbase-js && NODE_OPTIONS=--openssl-legacy-provider npm run build:umd
 
 # Build Admin Panel static bundle
 COPY src/userbase-server/admin-panel/package.json src/userbase-server/admin-panel/package-lock.json ./src/userbase-server/admin-panel/
-RUN cd src/userbase-server/admin-panel && npm install --no-audit --no-fund
+RUN cd src/userbase-server/admin-panel && npm ci --no-audit --no-fund
 COPY src/userbase-server/admin-panel ./src/userbase-server/admin-panel
 RUN cd src/userbase-server/admin-panel && NODE_OPTIONS=--openssl-legacy-provider npm run build
 
@@ -39,7 +41,7 @@ RUN npx babel src/userbase-server/ \
       --out-dir /dist/userbase-server \
       --source-maps \
       --ignore src/userbase-server/node_modules,src/userbase-server/admin-panel/ \
-  && cp src/userbase-server/package.json /dist/userbase-server/package.json \
+  && cp src/userbase-server/package.json src/userbase-server/package-lock.json /dist/userbase-server/ \
   && mkdir -p /dist/userbase-server/admin-panel/dist /dist/userbase-js/dist \
   && cp -R src/userbase-server/admin-panel/dist/. /dist/userbase-server/admin-panel/dist/ \
   && cp src/userbase-js/dist/userbase.js /dist/userbase-js/dist/userbase.js \
@@ -47,7 +49,7 @@ RUN npx babel src/userbase-server/ \
 
 # Install production-only server dependencies (including better-sqlite3 & bcrypt)
 WORKDIR /dist/userbase-server
-RUN npm install --omit=dev --no-audit --no-fund
+RUN npm ci --omit=dev --no-audit --no-fund
 
 # =============================================================================
 # Stage 2: Minimal non-root runtime image

@@ -2,7 +2,7 @@ services:
   - type: web
     name: userbase-self-hosted
     runtime: docker
-    dockerfilePath: ./Dockerfile
+    dockerfilePath: ./deploy/self-hosted/Dockerfile
     dockerContext: .
     plan: starter
     numInstances: 1
