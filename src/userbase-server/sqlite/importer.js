@@ -20,6 +20,9 @@ const openUrlStream = (urlString, redirectCount = 0) => {
 
     const parsed = new URL(urlString)
     if (parsed.protocol === 'file:') {
+      if (redirectCount > 0) {
+        return reject(new Error('Refusing redirect to file: protocol for USERBASE_IMPORT_URL'))
+      }
       const filePath = decodeURIComponent(parsed.pathname)
       if (!fs.existsSync(filePath)) {
         return reject(new Error(`Import file does not exist: ${filePath}`))
@@ -35,8 +38,16 @@ const openUrlStream = (urlString, redirectCount = 0) => {
     const req = client.get(parsed, { timeout: 60000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume()
-        const nextUrl = new URL(res.headers.location, parsed).toString()
-        openUrlStream(nextUrl, redirectCount + 1).then(resolve, reject)
+        let nextParsed
+        try {
+          nextParsed = new URL(res.headers.location, parsed)
+        } catch (err) {
+          return reject(new Error(`Invalid redirect URL for USERBASE_IMPORT_URL: ${err.message}`))
+        }
+        if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+          return reject(new Error(`Refusing redirect to unsupported protocol for USERBASE_IMPORT_URL: ${nextParsed.protocol}`))
+        }
+        openUrlStream(nextParsed.toString(), redirectCount + 1).then(resolve, reject)
         return
       }
 
@@ -209,11 +220,11 @@ const maybeImportDatabase = async (sqlitePath, options = {}) => {
 
     verifySqliteQuickCheck(tmpPath)
 
-    // Remove any stale WAL/SHM files from a prior database before atomic replace
+    // Atomically replace main DB file first so existing WAL/SHM stay intact if rename fails,
+    // then clear any stale WAL/SHM sidecars before SQLite opens the imported checkpointed DB.
+    fs.renameSync(tmpPath, sqlitePath)
     safeUnlink(sqlitePath + '-wal')
     safeUnlink(sqlitePath + '-shm')
-
-    fs.renameSync(tmpPath, sqlitePath)
 
     logger.info({ sqlitePath, sha256, downloadedBytes, isGzipped }, 'Successfully imported and verified SQLite database')
     return { imported: true, sha256, downloadedBytes, isGzipped }

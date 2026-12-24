@@ -200,6 +200,9 @@ const getDefaultTableNames = () => ({
   databases: setup.databaseTableName,
   userDatabases: setup.userDatabaseTableName,
   transactions: setup.transactionsTableName,
+  deletedAdmins: setup.deletedAdminsTableName,
+  deletedApps: setup.deletedAppsTableName,
+  deletedUsers: setup.deletedUsersTableName,
 })
 
 const getDefaultBucketNames = () => ({
@@ -290,6 +293,9 @@ const exportTenantToSqlite = async (options) => {
     databases: 0,
     transactions: 0,
     sessions: 0,
+    deletedAdmins: 0,
+    deletedApps: 0,
+    deletedUsers: 0,
     dbStateBlobs: 0,
     fileBlobs: 0,
     skippedSupersededDbStateBlobs: 0,
@@ -343,7 +349,7 @@ const exportTenantToSqlite = async (options) => {
     insertManyForTable(schema.resolveTableSpec('admin-access-tokens'), accessTokens)
     counts.adminAccessTokens = accessTokens.length
 
-    // 3. Apps
+    // 3. Apps (+ pending-purge deleted-admins and deleted-apps belonging to this tenant)
     const apps = await queryAll(ddbClient, {
       TableName: tables.apps,
       KeyConditionExpression: '#adminId = :adminId',
@@ -353,11 +359,42 @@ const exportTenantToSqlite = async (options) => {
     insertManyForTable(schema.resolveTableSpec('apps'), apps)
     counts.apps = apps.length
 
-    // 4. Domain whitelist + Users per app
-    const allUserIds = new Set()
-    const allUsers = []
+    if (tables.deletedAdmins) {
+      const deletedAdminRes = await ddbClient.get({
+        TableName: tables.deletedAdmins,
+        Key: { 'admin-id': adminId },
+      }).promise()
+      if (deletedAdminRes && deletedAdminRes.Item) {
+        insertRowForTable(schema.resolveTableSpec('deleted-admins'), stripSaasFieldsFromAdmin(deletedAdminRes.Item))
+        counts.deletedAdmins = 1
+      }
+    }
+
+    let deletedApps = []
+    if (tables.deletedApps) {
+      deletedApps = await scanAll(ddbClient, {
+        TableName: tables.deletedApps,
+        FilterExpression: '#adminId = :adminId',
+        ExpressionAttributeNames: { '#adminId': 'admin-id' },
+        ExpressionAttributeValues: { ':adminId': adminId },
+      })
+      insertManyForTable(schema.resolveTableSpec('deleted-apps'), deletedApps)
+      counts.deletedApps = deletedApps.length
+    }
+
+    const tenantAppIds = new Set()
     for (let i = 0; i < apps.length; i++) {
-      const appId = apps[i]['app-id']
+      if (apps[i]['app-id']) tenantAppIds.add(apps[i]['app-id'])
+    }
+    for (let i = 0; i < deletedApps.length; i++) {
+      if (deletedApps[i]['app-id']) tenantAppIds.add(deletedApps[i]['app-id'])
+    }
+
+    // 4. Domain whitelist + Users per app (including pending-purge deleted apps)
+    const allUserIds = new Set()
+    const tenantAppIdList = Array.from(tenantAppIds)
+    for (let i = 0; i < tenantAppIdList.length; i++) {
+      const appId = tenantAppIdList[i]
 
       const domains = await queryAll(ddbClient, {
         TableName: tables.domainWhitelist,
@@ -382,15 +419,34 @@ const exportTenantToSqlite = async (options) => {
         const userId = appUsers[u]['user-id']
         if (userId) {
           allUserIds.add(userId)
-          allUsers.push(appUsers[u])
         }
       }
     }
 
+    // 4b. Pending-purge deleted-users belonging to this tenant's apps
+    if (tables.deletedUsers && tenantAppIds.size > 0) {
+      const allDeletedUsers = await scanAll(ddbClient, {
+        TableName: tables.deletedUsers,
+      })
+      const tenantDeletedUsers = []
+      for (let i = 0; i < allDeletedUsers.length; i++) {
+        const du = allDeletedUsers[i]
+        if (du['app-id'] && tenantAppIds.has(du['app-id'])) {
+          tenantDeletedUsers.push(du)
+          if (du['user-id']) {
+            allUserIds.add(du['user-id'])
+          }
+        }
+      }
+      insertManyForTable(schema.resolveTableSpec('deleted-users'), tenantDeletedUsers)
+      counts.deletedUsers = tenantDeletedUsers.length
+    }
+
     // 5. User-databases per user (deduplicating unique database-ids)
     const uniqueDatabaseIds = new Set()
-    for (let i = 0; i < allUsers.length; i++) {
-      const userId = allUsers[i]['user-id']
+    const allUserIdList = Array.from(allUserIds)
+    for (let i = 0; i < allUserIdList.length; i++) {
+      const userId = allUserIdList[i]
       const userDbs = await queryAll(ddbClient, {
         TableName: tables.userDatabases,
         KeyConditionExpression: '#userId = :userId',
@@ -539,6 +595,9 @@ const exportTenantToSqlite = async (options) => {
     verifyCount('databases', counts.databases)
     verifyCount('transactions', counts.transactions)
     verifyCount('sessions', counts.sessions)
+    verifyCount('deleted_admins', counts.deletedAdmins)
+    verifyCount('deleted_apps', counts.deletedApps)
+    verifyCount('deleted_users', counts.deletedUsers)
     verifyCount('blobs', counts.dbStateBlobs + counts.fileBlobs)
 
     const quickCheck = targetDb.pragma('quick_check')

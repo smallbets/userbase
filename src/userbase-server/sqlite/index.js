@@ -68,13 +68,13 @@ const init = async (options = {}) => {
   // Step 1: Refuse to boot on ephemeral container rootfs unless explicitly opted out
   volumeGuard.assertPersistentVolume(sqlitePath, options.volumeGuardOptions)
 
-  // Step 2: Optional first-boot (or forced) database download from USERBASE_IMPORT_URL
-  await importer.maybeImportDatabase(sqlitePath, options.importerOptions)
-
-  // Step 3: Ensure parent directory exists and open SQLite database
+  // Step 2: Ensure parent directory exists before importing or opening SQLite database
   if (sqlitePath !== ':memory:') {
     fs.mkdirSync(path.dirname(sqlitePath), { recursive: true })
   }
+
+  // Step 3: Optional first-boot (or forced) database download from USERBASE_IMPORT_URL
+  await importer.maybeImportDatabase(sqlitePath, options.importerOptions)
 
   const Database = loadBetterSqlite3()
   const db = new Database(sqlitePath)
