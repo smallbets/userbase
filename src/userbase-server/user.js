@@ -2668,6 +2668,7 @@ exports.updateSubscriptionInDdb = async (logChildObject, logs, metadata, custome
     updateUserParams.ReturnValues = 'ALL_NEW'
     const result = await ddbClient.update(updateUserParams).promise()
     const updatedUser = result.Attributes
+    cache.invalidateUser({ userId, appId, username: user['username'] })
 
     const updatedUserResult = {
       ...buildUserResult(updatedUser, app, admin),

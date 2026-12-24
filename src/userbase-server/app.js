@@ -5,6 +5,7 @@ import statusCodes from './statusCodes'
 import setup from './setup'
 import userController from './user'
 import adminController from './admin'
+import cache from './cache'
 import { trimReq, lastEvaluatedKeyToNextPageToken, nextPageTokenToLastEvaluatedKey } from './utils'
 
 const UUID_STRING_LENGTH = 36
@@ -50,6 +51,7 @@ async function createApp(appName, adminId, encryptionMode = 'end-to-end', appId 
 
     const ddbClient = connection.ddbClient()
     await ddbClient.put(params).promise()
+    cache.invalidateApp(appId)
     return app
   } catch (e) {
     if (e.data === 'App name cannot be blank') throw e
@@ -148,6 +150,10 @@ async function getApp(adminId, appName) {
 exports.getApp = getApp
 
 async function getAppByAppId(appId) {
+  const cached = cache.appById.get(appId)
+  if (cached !== undefined) return cached
+
+  const ver = cache.appById.getVersion()
   const params = {
     TableName: setup.appsTableName,
     IndexName: setup.appIdIndex,
@@ -173,7 +179,9 @@ async function getAppByAppId(appId) {
     throw new Error(errorMsg)
   }
 
-  return appResponse.Items[0]
+  const app = appResponse.Items[0]
+  cache.appById.setIfUnchanged(appId, app, ver)
+  return app
 }
 exports.getAppByAppId = getAppByAppId
 
@@ -219,11 +227,18 @@ exports.deleteApp = async function (req, res) {
       },
       ExpressionAttributeNames: {
         '#adminId': 'admin-id'
-      }
+      },
+      ReturnValues: 'ALL_NEW'
     }
 
     const ddbClient = connection.ddbClient()
-    await ddbClient.update(params).promise()
+    const updateResult = await ddbClient.update(params).promise()
+    const deletedAppId = updateResult && updateResult.Attributes && updateResult.Attributes['app-id']
+    if (deletedAppId) {
+      cache.invalidateApp(deletedAppId)
+    } else {
+      cache.invalidateAppByAdminAndName(adminId, appName)
+    }
 
     return res.end()
   } catch (e) {
@@ -277,6 +292,7 @@ const permanentDelete = async (adminId, appName, appId) => {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.transactWrite(transactionParams).promise()
+  cache.invalidateApp(appId)
 
   logger.child(logChildObject).info('Finished permanent deleting app')
 }
@@ -644,6 +660,7 @@ const _setTrialPeriodInDdb = async function (adminId, appName, appId, trialPerio
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateApp(appId)
 }
 
 exports.setTrialPeriod = async function (req, res) {
@@ -760,6 +777,7 @@ const _setPaymentsModeInDdb = async function (adminId, appName, appId, paymentsM
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateApp(appId)
 }
 
 const _setPaymentsMode = async function (req, res, paymentsMode, log1, log2, log3) {
@@ -826,6 +844,7 @@ const _setPaymentRequiredInDdb = async function (adminId, appName, appId, paymen
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateApp(appId)
 }
 
 const _setPaymentRequired = async function (req, res, log1, log2, log3) {
@@ -899,6 +918,7 @@ const _setEnableAutomaticTaxInDdb = async function (adminId, appName, appId, ena
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateApp(appId)
 }
 
 const _setEnableAutomaticTax = async (req, res, log1, log2, log3) => {
@@ -972,6 +992,7 @@ const _setAllowPromotionCodesInDdb = async function (adminId, appName, appId, al
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(params).promise()
+  cache.invalidateApp(appId)
 }
 
 const _setAllowPromotionCodes = async (req, res, log1, log2, log3) => {
@@ -1100,6 +1121,7 @@ exports.modifyEncryptionMode = async function (req, res) {
 
     const ddbClient = connection.ddbClient()
     await ddbClient.update(params).promise()
+    cache.invalidateApp(appId)
 
     logger
       .child({ ...logChildObject, statusCode: statusCodes['Success'] })
@@ -1161,6 +1183,7 @@ exports.addDomainToWhitelist = async function (req, res) {
     try {
       const ddbClient = connection.ddbClient()
       await ddbClient.put(params).promise()
+      cache.invalidateDomainWhitelist(appId)
     } catch (e) {
       if (e.name === 'ConditionalCheckFailedException') throw {
         status: statusCodes['Conflict'],
@@ -1248,6 +1271,7 @@ exports.deleteDomainFromWhitelist = async function (req, res) {
 
     const ddbClient = connection.ddbClient()
     await ddbClient.delete(params).promise()
+    cache.invalidateDomainWhitelist(appId)
 
     logger.child(logChildObject).info('Successfully deleted domain from whitelist')
     return res.end()
@@ -1261,23 +1285,43 @@ exports.deleteDomainFromWhitelist = async function (req, res) {
   }
 }
 
-const _usingDomainWhitelist = async function (appId) {
+const _getDomainWhitelistSet = async function (appId) {
+  const cached = cache.domainWhitelistByAppId.get(appId)
+  if (cached !== undefined) return cached
+
+  const ver = cache.domainWhitelistByAppId.getVersion()
   const params = {
     TableName: setup.domainWhitelistTableName,
-    Limit: '1',
-    Select: 'COUNT',
     KeyConditionExpression: '#appId = :appId',
+    ProjectionExpression: '#domain',
     ExpressionAttributeValues: {
       ':appId': appId,
     },
     ExpressionAttributeNames: {
       '#appId': 'app-id',
+      '#domain': 'domain',
     }
   }
 
   const ddbClient = connection.ddbClient()
-  const domainWhitelistResponse = await ddbClient.query(params).promise()
-  return domainWhitelistResponse.Count > 0
+  const domainSet = new Set()
+  let response = await ddbClient.query(params).promise()
+  const items = (response && response.Items) || []
+  for (let i = 0; i < items.length; i++) {
+    if (items[i] && items[i].domain) domainSet.add(items[i].domain)
+  }
+
+  while (response && response.LastEvaluatedKey) {
+    params.ExclusiveStartKey = response.LastEvaluatedKey
+    response = await ddbClient.query(params).promise()
+    const pageItems = (response && response.Items) || []
+    for (let i = 0; i < pageItems.length; i++) {
+      if (pageItems[i] && pageItems[i].domain) domainSet.add(pageItems[i].domain)
+    }
+  }
+
+  cache.domainWhitelistByAppId.setIfUnchanged(appId, domainSet, ver)
+  return domainSet
 }
 
 exports.validateOrigin = async function (appId, origin) {
@@ -1285,22 +1329,10 @@ exports.validateOrigin = async function (appId, origin) {
   // see: https://stackoverflow.com/questions/42239643/when-do-browsers-send-the-origin-header-when-do-browsers-set-the-origin-to-null
   if (!origin || origin === 'null') return
 
-  const params = {
-    TableName: setup.domainWhitelistTableName,
-    Key: {
-      'app-id': appId,
-      'domain': origin
-    }
-  }
-
-  const ddbClient = connection.ddbClient()
-  const [domainResponse, usingDomainWhitelist] = await Promise.all([
-    ddbClient.get(params).promise(),
-    _usingDomainWhitelist(appId)
-  ])
+  const domainSet = await _getDomainWhitelistSet(appId)
 
   // if using domain whitelist and domain is not in the list, domain not whitelisted
-  if (usingDomainWhitelist && !domainResponse.Item) throw {
+  if (domainSet.size > 0 && !domainSet.has(origin)) throw {
     status: statusCodes['Forbidden'],
     error: {
       message: 'Domain not whitelisted'

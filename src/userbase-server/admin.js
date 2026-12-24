@@ -8,6 +8,7 @@ import appController from './app'
 import userController from './user'
 import { validateEmail, trimReq, getTtl } from './utils'
 import stripe from './stripe'
+import cache from './cache'
 
 // source: https://github.com/OWASP/CheatSheetSeries/blob/master/cheatsheets/Session_Management_Cheat_Sheet.md#session-id-length
 const ACCEPTABLE_RANDOM_BYTES_FOR_SAFE_SESSION_ID = 16
@@ -125,6 +126,8 @@ async function createAdmin(email, password, fullName, adminId = uuidv4(), receiv
 
       const ddbClient = connection.ddbClient()
       await ddbClient.transactWrite(params).promise()
+      cache.invalidateAdmin(adminId)
+      cache.invalidateApp(trialApp['app-id'])
     } catch (e) {
       if (e.message.includes('[ConditionalCheckFailed')) {
         throw {
@@ -177,6 +180,10 @@ exports.createAdminController = async function (req, res) {
 }
 
 const findAdminByAdminId = async (adminId) => {
+  const cached = cache.adminById.get(adminId)
+  if (cached !== undefined) return cached
+
+  const ver = cache.adminById.getVersion()
   const params = {
     TableName: setup.adminTableName,
     IndexName: setup.adminIdIndex,
@@ -201,7 +208,9 @@ const findAdminByAdminId = async (adminId) => {
     throw new Error(errorMsg)
   }
 
-  return adminResponse.Items[0]
+  const admin = adminResponse.Items[0]
+  cache.adminById.setIfUnchanged(adminId, admin, ver)
+  return admin
 }
 exports.findAdminByAdminId = findAdminByAdminId
 
@@ -511,6 +520,7 @@ exports.permanentDelete = async function (admin) {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.transactWrite(transactionParams).promise()
+  cache.invalidateAdmin(adminId)
 
   logger.child(logChildObject).info('Deleted admin permanently')
 }
@@ -538,6 +548,9 @@ const setTempPassword = async (email, tempPassword) => {
 
   try {
     const adminResponse = await ddbClient.update(params).promise()
+    if (adminResponse && adminResponse.Attributes && adminResponse.Attributes['admin-id']) {
+      cache.invalidateAdmin(adminResponse.Attributes['admin-id'])
+    }
     return adminResponse.Attributes
   } catch (e) {
     if (e.name === 'ConditionalCheckFailedException') {
@@ -618,6 +631,7 @@ const _updateAdminExcludingEmailUpdate = async (oldAdmin, adminId, fullName) => 
   try {
     const ddbClient = connection.ddbClient()
     await ddbClient.update(params).promise()
+    cache.invalidateAdmin(adminId)
   } catch (e) {
     if (e.name === 'ConditionalCheckFailedException') {
       throw new Error('Admin not found')
@@ -653,6 +667,7 @@ const _updateAdminIncludingEmailUpdate = async (oldAdmin, adminId, email, fullNa
   try {
     const ddbClient = connection.ddbClient()
     await ddbClient.transactWrite(params).promise()
+    cache.invalidateAdmin(adminId)
   } catch (e) {
     if (e.message.includes('[ConditionalCheckFailed')) {
       throw new Error('Admin not found')
@@ -719,6 +734,7 @@ const _changePassword = async (admin, adminId, password) => {
   try {
     const ddbClient = connection.ddbClient()
     await ddbClient.update(params).promise()
+    cache.invalidateAdmin(adminId)
   } catch (e) {
     if (e.name === 'ConditionalCheckFailedException') {
       throw new Error('Admin not found')
@@ -795,6 +811,7 @@ exports.deleteAdmin = async function (req, res) {
 
     const ddbClient = connection.ddbClient()
     await ddbClient.update(params).promise()
+    cache.invalidateAdmin(adminId)
 
     return res.end()
   } catch (e) {
@@ -896,6 +913,7 @@ exports.updateSubscriptionInDdb = async (logChildObject, logs, metadata, custome
   const updateUserParams = await _buildStripeSubscriptionDdbParams(admin, customerId, subscriptionId, subscriptionPlanId, status, cancelAt, stripeEventTimestamp)
   const ddbClient = connection.ddbClient()
   await ddbClient.update(updateUserParams).promise()
+  cache.invalidateAdmin(adminId)
 }
 
 exports.updateSubscriptionPaymentSession = async function (req, res) {
@@ -939,6 +957,7 @@ const _cancelStripeSubscriptionInDdb = async (admin, cancelAt, subscriptionType)
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(updateAdminParams).promise()
+  cache.invalidateAdmin(admin['admin-id'])
 }
 
 const _resumeStripeSubscriptionInDdb = async (admin, subscriptionType) => {
@@ -949,6 +968,7 @@ const _resumeStripeSubscriptionInDdb = async (admin, subscriptionType) => {
 
   const ddbClient = connection.ddbClient()
   await ddbClient.update(updateAdminParams).promise()
+  cache.invalidateAdmin(admin['admin-id'])
 }
 
 const _cancelSubscription = async (admin, subscriptionId, subscriptionType) => {
@@ -1194,6 +1214,7 @@ exports.completeStripeConnection = async function (req, res) {
 
       const ddbClient = connection.ddbClient()
       await ddbClient.update(params).promise()
+      cache.invalidateAdmin(adminId)
     }
 
     logger
@@ -1227,6 +1248,7 @@ exports.disconnectStripeAccount = async function (req, res) {
 
     const ddbClient = connection.ddbClient()
     await ddbClient.update(params).promise()
+    cache.invalidateAdmin(adminId)
 
     logger
       .child({ ...logChildObject, statusCode: statusCodes['Success'] })
