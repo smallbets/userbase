@@ -19,6 +19,12 @@ import emailService from '../../src/userbase-server/email'
 import exporter from '../../src/userbase-server/exporter'
 import setup from '../../src/userbase-server/setup'
 import admin from '../../src/userbase-server/admin'
+import dbController from '../../src/userbase-server/db'
+import userController from '../../src/userbase-server/user'
+import connections from '../../src/userbase-server/ws'
+import cache from '../../src/userbase-server/cache'
+import meter from '../../src/userbase-server/meter'
+import purge from '../../src/userbase-server/purge'
 
 let passed = 0
 let failed = 0
@@ -897,6 +903,32 @@ const runAll = async () => {
         Item: { 'session-id': 's-user-b', 'user-id': 'user-b1', 'auth-token': 'at-b', ttl: nowSec + 3600 },
       }).promise()
 
+      // Pending-purge deleted-* rows for Tenant A and Tenant B
+      await srcDdb.put({
+        TableName: setup.deletedAdminsTableName,
+        Item: { 'admin-id': 'admin-a', email: 'tenanta@example.com', 'stripe-customer-id': 'cus_del_a' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.deletedAdminsTableName,
+        Item: { 'admin-id': 'admin-b', email: 'tenantb@example.com' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.deletedAppsTableName,
+        Item: { 'app-id': 'app-a-del', 'admin-id': 'admin-a', 'app-name': 'Old A App' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.deletedAppsTableName,
+        Item: { 'app-id': 'app-b-del', 'admin-id': 'admin-b', 'app-name': 'Old B App' },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.deletedUsersTableName,
+        Item: { 'user-id': 'user-a-del', 'app-id': 'app-a', username: 'ghost-a', 'password-token': pwTokenA },
+      }).promise()
+      await srcDdb.put({
+        TableName: setup.deletedUsersTableName,
+        Item: { 'user-id': 'user-b-del', 'app-id': 'app-b', username: 'ghost-b', 'password-token': pwTokenB },
+      }).promise()
+
       // Wrap source DDB & S3 in STRICT READ-ONLY SPY (throws on ANY write call!)
       const forbidWrite = (name) => () => { throw new Error(`Exporter attempted forbidden write: ${name}`) }
       const readOnlyDdb = {
@@ -947,6 +979,9 @@ const runAll = async () => {
       assert.strictEqual(manifest1.counts.skippedSupersededDbStateBlobs, 1)
       assert.strictEqual(manifest1.counts.fileBlobs, 1)
       assert.strictEqual(manifest1.counts.sessions, 2)
+      assert.strictEqual(manifest1.counts.deletedAdmins, 1)
+      assert.strictEqual(manifest1.counts.deletedApps, 1)
+      assert.strictEqual(manifest1.counts.deletedUsers, 1)
       assert.strictEqual(manifest1.cacheMisses, 2)
       assert.strictEqual(manifest1.cacheHits, 0)
       assert.strictEqual(s3GetCount, 2)
@@ -965,6 +1000,20 @@ const runAll = async () => {
       // Tenant B must NOT exist anywhere in exported DB
       assert.strictEqual((await expDdb.get({ TableName: setup.adminTableName, Key: { email: 'tenantb@example.com' } }).promise()).Item, undefined)
       assert.strictEqual((await expDdb.get({ TableName: setup.usersTableName, Key: { username: 'mallory', 'app-id': 'app-b' } }).promise()).Item, undefined)
+      assert.strictEqual((await expDdb.get({ TableName: setup.deletedAdminsTableName, Key: { 'admin-id': 'admin-b' } }).promise()).Item, undefined)
+      assert.strictEqual((await expDdb.get({ TableName: setup.deletedAppsTableName, Key: { 'app-id': 'app-b-del' } }).promise()).Item, undefined)
+      assert.strictEqual((await expDdb.get({ TableName: setup.deletedUsersTableName, Key: { 'user-id': 'user-b-del' } }).promise()).Item, undefined)
+
+      // Tenant A's pending-purge deleted-* items WERE exported (with SaaS fields stripped on deleted-admins)
+      const exportedDelAdmin = (await expDdb.get({ TableName: setup.deletedAdminsTableName, Key: { 'admin-id': 'admin-a' } }).promise()).Item
+      assert.strictEqual(exportedDelAdmin['admin-id'], 'admin-a')
+      assert.strictEqual(exportedDelAdmin['stripe-customer-id'], undefined)
+      const exportedDelApp = (await expDdb.get({ TableName: setup.deletedAppsTableName, Key: { 'app-id': 'app-a-del' } }).promise()).Item
+      assert.strictEqual(exportedDelApp['app-name'], 'Old A App')
+      const exportedDelUser = (await expDdb.get({ TableName: setup.deletedUsersTableName, Key: { 'user-id': 'user-a-del' } }).promise()).Item
+      assert.strictEqual(exportedDelUser.username, 'ghost-a')
+      assert.strictEqual(Buffer.isBuffer(exportedDelUser['password-token']), true)
+      assert.strictEqual(pwTokenA.equals(exportedDelUser['password-token']), true)
 
       // Tenant A's user Buffer token round-tripped identically
       const exportedAlice = (await expDdb.get({ TableName: setup.usersTableName, Key: { username: 'alice', 'app-id': 'app-a' } }).promise()).Item
@@ -1054,6 +1103,345 @@ const runAll = async () => {
         if (savedEnv[k] === undefined) delete process.env[k]
         else process.env[k] = savedEnv[k]
       }
+      rmDirRecursive(dir)
+    }
+  })
+
+  await test('Atomic single-admin bootstrap race: concurrent createAdminController requests only allow 1 winner', async () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, 'race.db')
+    const savedEnv = {
+      USERBASE_STORAGE_BACKEND: process.env.USERBASE_STORAGE_BACKEND,
+      USERBASE_SELF_HOSTED: process.env.USERBASE_SELF_HOSTED,
+      USERBASE_SQLITE_PATH: process.env.USERBASE_SQLITE_PATH,
+      USERBASE_ALLOW_EPHEMERAL_DATA: process.env.USERBASE_ALLOW_EPHEMERAL_DATA,
+      USERBASE_ALLOW_ADMIN_SIGNUP: process.env.USERBASE_ALLOW_ADMIN_SIGNUP,
+    }
+    delete process.env.USERBASE_ALLOW_ADMIN_SIGNUP
+    process.env.USERBASE_STORAGE_BACKEND = 'sqlite'
+    process.env.USERBASE_SELF_HOSTED = '1'
+    process.env.USERBASE_SQLITE_PATH = dbPath
+    process.env.USERBASE_ALLOW_EPHEMERAL_DATA = '1'
+
+    const makeMockRes = () => {
+      const state = { status: 200, body: null, cookies: {} }
+      const res = {
+        status(code) { state.status = code; return res },
+        send(body) { state.body = body; return res },
+        cookie(name, val) { state.cookies[name] = val; return res },
+      }
+      return { res, state }
+    }
+
+    try {
+      await setup.init({ emailDomain: 'local.test' })
+      assert.strictEqual(await admin.canCreateAdmin(), true)
+
+      // Fire 5 concurrent signup requests with distinct emails simultaneously
+      const attempts = Array.from({ length: 5 }, (_, idx) => {
+        const { res, state } = makeMockRes()
+        const req = {
+          body: {
+            email: `racer${idx}@local.test`,
+            password: 'strong-password-123',
+            fullName: `Racer ${idx}`,
+          },
+        }
+        return admin.createAdminController(req, res).then(() => state)
+      })
+
+      const results = await Promise.all(attempts)
+      const winners = results.filter(r => r.status === 200)
+      const forbidden = results.filter(r => r.status === 403)
+      assert.strictEqual(winners.length, 1, `Expected exactly 1 bootstrap winner, got ${JSON.stringify(results)}`)
+      assert.strictEqual(forbidden.length, 4, `Expected 4 forbidden losers, got ${JSON.stringify(results)}`)
+
+      // Verify exactly 1 row in admins table
+      const adminCount = sqlite.getDb().prepare('SELECT COUNT(*) AS cnt FROM admins').get().cnt
+      assert.strictEqual(adminCount, 1)
+      assert.strictEqual(await admin.canCreateAdmin(), false)
+
+      // Direct createAdmin with atomicBootstrapLock=true also rejects with 403
+      let lockedErr = null
+      try {
+        await admin.createAdmin('late@local.test', 'password123', 'Late', undefined, false, false, { atomicBootstrapLock: true })
+      } catch (e) {
+        lockedErr = e
+      }
+      assert(lockedErr && lockedErr.status === 403, `Expected 403 from atomicBootstrapLock, got ${JSON.stringify(lockedErr)}`)
+    } finally {
+      sqlite.close()
+      for (const k of Object.keys(savedEnv)) {
+        if (savedEnv[k] === undefined) delete process.env[k]
+        else process.env[k] = savedEnv[k]
+      }
+      rmDirRecursive(dir)
+    }
+  })
+
+  await test('Write-freeze gating (zero lookup when export disabled), bundle-chunk & forgot-password freeze, nightly skip, export rollback & concurrency lock', async () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, 'freeze.db')
+    const savedEnv = {
+      USERBASE_STORAGE_BACKEND: process.env.USERBASE_STORAGE_BACKEND,
+      USERBASE_SELF_HOSTED: process.env.USERBASE_SELF_HOSTED,
+      USERBASE_SQLITE_PATH: process.env.USERBASE_SQLITE_PATH,
+      USERBASE_ALLOW_EPHEMERAL_DATA: process.env.USERBASE_ALLOW_EPHEMERAL_DATA,
+      USERBASE_ENABLE_SELF_HOSTED_EXPORT: process.env.USERBASE_ENABLE_SELF_HOSTED_EXPORT,
+    }
+    delete process.env.USERBASE_ENABLE_SELF_HOSTED_EXPORT
+    process.env.USERBASE_STORAGE_BACKEND = 'sqlite'
+    process.env.USERBASE_SELF_HOSTED = '1'
+    process.env.USERBASE_SQLITE_PATH = dbPath
+    process.env.USERBASE_ALLOW_EPHEMERAL_DATA = '1'
+
+    const makeMockRes = () => {
+      const state = { status: 200, body: null, headers: {} }
+      const listeners = {}
+      const res = {
+        headersSent: false,
+        setHeader(k, v) { state.headers[k.toLowerCase()] = v },
+        status(code) { state.status = code; return res },
+        send(body) { res.headersSent = true; state.body = body; return res },
+        on(ev, fn) { listeners[ev] = fn; return res },
+        once(ev, fn) { listeners[ev] = fn; return res },
+        emit(ev, arg) { if (listeners[ev]) listeners[ev](arg) },
+        destroy() {},
+      }
+      return { res, state }
+    }
+
+    // Verify server.js gates WS write-freeze lookup behind isSelfHostedExportEnabled()
+    const serverSrc = fs.readFileSync(path.join(__dirname, '../../src/userbase-server/server.js'), 'utf8')
+    assert(
+      serverSrc.includes('if (selfHostedConfig.isSelfHostedExportEnabled() && isWriteAction)'),
+      'server.js must gate WS write-freeze admin lookup behind isSelfHostedExportEnabled()'
+    )
+
+    try {
+      await setup.init({ emailDomain: 'local.test' })
+      const adminId = await admin.createAdmin('freeze@local.test', 'password123', 'Freeze Admin', 'adm-freeze')
+      const ddb = sqlite.getDdbClient()
+      const appsRes = await ddb.query({
+        TableName: setup.appsTableName,
+        KeyConditionExpression: '#adminId = :adminId',
+        ExpressionAttributeNames: { '#adminId': 'admin-id' },
+        ExpressionAttributeValues: { ':adminId': adminId },
+      }).promise()
+      const app = appsRes.Items[0]
+
+      await ddb.put({
+        TableName: setup.usersTableName,
+        Item: {
+          username: 'frozenuser',
+          'app-id': app['app-id'],
+          'user-id': 'usr-freeze-1',
+          email: 'frozenuser@local.test',
+          'password-salt': 'salt',
+          'password-token-salt': 'tsalt',
+          'ecdsa-public-key': 'pk',
+        },
+      }).promise()
+
+      // Seed a cached bundle token so uploadBundleChunk reaches the freeze check
+      connections.sockets = connections.sockets || {}
+      connections.sockets['usr-freeze-1'] = { tokens: {} }
+      connections.cacheToken('usr-freeze-1', 'db-freeze-11bnd-1')
+
+      // 1. When USERBASE_ENABLE_SELF_HOSTED_EXPORT is disabled, uploadBundleChunk makes ZERO admin lookups!
+      const origFindAdmin = admin.findAdminByAdminId
+      let findAdminCalls = 0
+      admin.findAdminByAdminId = async (...args) => {
+        findAdminCalls += 1
+        return origFindAdmin(...args)
+      }
+      try {
+        const { res, state } = makeMockRes()
+        await dbController.uploadBundleChunk({
+          query: { userId: 'usr-freeze-1', databaseId: 'db-freeze-1', bundleId: 'bnd-1', chunkNumber: '0', seqNo: '1' },
+          headers: {},
+        }, res)
+        assert.strictEqual(findAdminCalls, 0, 'uploadBundleChunk must NOT look up admin when export is disabled')
+        assert.strictEqual(state.status, 400) // reached content-length check without touching admin table
+      } finally {
+        admin.findAdminByAdminId = origFindAdmin
+      }
+
+      // 2. Enable export & freeze the admin
+      process.env.USERBASE_ENABLE_SELF_HOSTED_EXPORT = '1'
+      const freezeRes = makeMockRes()
+      await admin.freezeWrites({}, Object.assign(freezeRes.res, { locals: { admin: await admin.findAdminByAdminId(adminId) } }))
+      assert.strictEqual(freezeRes.state.status, 200)
+      cache.invalidateAdmin(adminId)
+
+      // 2a. POST /v1/api/bundle-chunk must be rejected with 503
+      const chunkRes = makeMockRes()
+      await dbController.uploadBundleChunk({
+        query: { userId: 'usr-freeze-1', databaseId: 'db-freeze-1', bundleId: 'bnd-1', chunkNumber: '0', seqNo: '1' },
+        headers: { 'content-length': '10' },
+      }, chunkRes.res)
+      assert.strictEqual(chunkRes.state.status, 503)
+      assert(String(chunkRes.state.body).includes('frozen'))
+
+      // 2b. initForgotPassword & forgotPassword must be rejected with 503
+      const initFpRes = await userController.initForgotPassword({}, app['app-id'], 'frozenuser')
+      assert.strictEqual(initFpRes.status, 503)
+      assert.strictEqual(initFpRes.data.name, 'WritesFrozenForExport')
+
+      const fpRes = await userController.forgotPassword({}, Buffer.from('tok'), 'sig', { 'ecdsa-public-key': 'pk' }, app)
+      assert.strictEqual(fpRes.status, 503)
+      assert.strictEqual(fpRes.data.name, 'WritesFrozenForExport')
+
+      // 2c. Nightly meter & purge must skip frozen tenant!
+      await ddb.put({
+        TableName: setup.deletedUsersTableName,
+        Item: { 'user-id': 'usr-del-frozen', 'app-id': app['app-id'], username: 'deleted-while-frozen' },
+      }).promise()
+      await meter('nightly-freeze-test')
+      const adminAfterMeter = await admin.findAdminByAdminId(adminId)
+      assert.strictEqual(adminAfterMeter['last-metered'], undefined, 'meter should skip frozen admin')
+
+      await purge('nightly-freeze-test')
+      const stillInDeletedUsers = (await ddb.get({
+        TableName: setup.deletedUsersTableName,
+        Key: { 'user-id': 'usr-del-frozen' },
+      }).promise()).Item
+      assert(stillInDeletedUsers, 'purge should skip deleted-users belonging to a frozen tenant')
+
+      // Unfreeze before testing exportSelfHosted auto-rollback + concurrency lock
+      const unfreezeRes = makeMockRes()
+      await admin.unfreezeWrites({}, Object.assign(unfreezeRes.res, { locals: { admin: await admin.findAdminByAdminId(adminId) } }))
+      assert.strictEqual(unfreezeRes.state.status, 200)
+      cache.invalidateAdmin(adminId)
+
+      // 3. exportSelfHosted with freeze=true automatically unfreezes on failure
+      const origExport = exporter.exportTenantToSqlite
+      exporter.exportTenantToSqlite = async () => { throw new Error('Simulated S3 failure') }
+      try {
+        const currentAdmin = await admin.findAdminByAdminId(adminId)
+        assert.strictEqual(currentAdmin['export-frozen'], undefined)
+        const failRes = makeMockRes()
+        failRes.res.locals = { admin: currentAdmin }
+        await admin.exportSelfHosted({ body: { freeze: true } }, failRes.res)
+        assert.strictEqual(failRes.state.status, 500)
+
+        cache.invalidateAdmin(adminId)
+        const afterFailAdmin = await admin.findAdminByAdminId(adminId)
+        assert.strictEqual(afterFailAdmin['export-frozen'], undefined, 'Admin should be automatically unfrozen when freeze=true export fails')
+      } finally {
+        exporter.exportTenantToSqlite = origExport
+      }
+
+      // 4. exportSelfHosted per-admin concurrency lock rejects overlapping export with 409 Conflict
+      let releaseFirstExport
+      const firstExportGate = new Promise((resolve) => { releaseFirstExport = resolve })
+      exporter.exportTenantToSqlite = async () => {
+        await firstExportGate
+        throw new Error('Abort first export after concurrency check')
+      }
+      try {
+        const currentAdmin = await admin.findAdminByAdminId(adminId)
+        const res1 = makeMockRes()
+        res1.res.locals = { admin: currentAdmin }
+        const firstPromise = admin.exportSelfHosted({ body: { freeze: false } }, res1.res)
+
+        // While first export is still awaiting firstExportGate, second concurrent export must get 409
+        const res2 = makeMockRes()
+        res2.res.locals = { admin: currentAdmin }
+        await admin.exportSelfHosted({ body: { freeze: false } }, res2.res)
+        assert.strictEqual(res2.state.status, 409)
+
+        releaseFirstExport()
+        await firstPromise
+        assert.strictEqual(res1.state.status, 500)
+      } finally {
+        exporter.exportTenantToSqlite = origExport
+      }
+    } finally {
+      connections.invalidateToken('usr-freeze-1', 'db-freeze-11bnd-1')
+      if (connections.sockets) delete connections.sockets['usr-freeze-1']
+      sqlite.close()
+      for (const k of Object.keys(savedEnv)) {
+        if (savedEnv[k] === undefined) delete process.env[k]
+        else process.env[k] = savedEnv[k]
+      }
+      rmDirRecursive(dir)
+    }
+  })
+
+  await test('sqlite.init creates missing nested parent directory before USERBASE_IMPORT_URL and importer blocks non-HTTP(S) redirects', async () => {
+    const dir = makeTempDir()
+    const srcDbPath = path.join(dir, 'src.db')
+    const gzPath = path.join(dir, 'src.db.gz')
+    const srcDb = new Database(srcDbPath)
+    schema.initializeSchema(srcDb)
+    srcDb.prepare('INSERT INTO admins (email, admin_id, data_json) VALUES (?, ?, ?)').run(
+      'nested@example.com', 'adm-nested', JSON.stringify({ email: 'nested@example.com', 'admin-id': 'adm-nested' })
+    )
+    srcDb.pragma('wal_checkpoint(TRUNCATE)')
+    srcDb.close()
+    const gzBuf = zlib.gzipSync(fs.readFileSync(srcDbPath))
+    fs.writeFileSync(gzPath, gzBuf)
+
+    const httpServer = http.createServer((req, res) => {
+      if (req.url === '/redirect-file') {
+        res.writeHead(302, { Location: 'file:///etc/hosts' })
+        res.end()
+      } else if (req.url === '/redirect-ftp') {
+        res.writeHead(302, { Location: 'ftp://example.com/userbase.db.gz' })
+        res.end()
+      } else if (req.url === '/redirect-http') {
+        res.writeHead(302, { Location: '/valid.db.gz' })
+        res.end()
+      } else if (req.url === '/valid.db.gz') {
+        res.writeHead(200, { 'Content-Type': 'application/gzip' })
+        res.end(gzBuf)
+      } else {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+    const port = httpServer.address().port
+
+    try {
+      // 1. Reject redirect to file: scheme
+      let fileRedirErr = null
+      try {
+        await importer.maybeImportDatabase(path.join(dir, 'should-not-exist-1.db'), {
+          importConfig: { url: `http://127.0.0.1:${port}/redirect-file`, force: false },
+        })
+      } catch (e) {
+        fileRedirErr = e
+      }
+      assert(fileRedirErr && fileRedirErr.message.includes('Refusing redirect to unsupported protocol'), `Expected file: redirect refusal, got ${fileRedirErr}`)
+
+      // 2. Reject redirect to ftp: scheme
+      let ftpRedirErr = null
+      try {
+        await importer.maybeImportDatabase(path.join(dir, 'should-not-exist-2.db'), {
+          importConfig: { url: `http://127.0.0.1:${port}/redirect-ftp`, force: false },
+        })
+      } catch (e) {
+        ftpRedirErr = e
+      }
+      assert(ftpRedirErr && ftpRedirErr.message.includes('Refusing redirect to unsupported protocol'), `Expected ftp: redirect refusal, got ${ftpRedirErr}`)
+
+      // 3. sqlite.init into a non-existent deeply nested directory with HTTP->HTTP redirect succeeds without ENOENT
+      const nestedTarget = path.join(dir, 'does', 'not', 'exist', 'yet', 'userbase.db')
+      await sqlite.init({
+        sqlitePath: nestedTarget,
+        volumeGuardOptions: { allowEphemeral: true },
+        importerOptions: {
+          importConfig: { url: `http://127.0.0.1:${port}/redirect-http`, force: false },
+        },
+      })
+      const row = sqlite.getDb().prepare('SELECT admin_id FROM admins WHERE email = ?').get('nested@example.com')
+      assert.strictEqual(row && row.admin_id, 'adm-nested')
+      sqlite.close()
+    } finally {
+      sqlite.close()
+      httpServer.close()
       rmDirRecursive(dir)
     }
   })
