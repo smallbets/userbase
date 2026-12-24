@@ -3,7 +3,8 @@
 const express = require('express')
 const compression = require('compression')
 const cors = require('cors')
-const userbase = require('../../npm_build/userbase-server')
+const userbaseMod = require('../../npm_build/userbase-server')
+const userbase = userbaseMod.default || userbaseMod
 
 const app = express()
 
