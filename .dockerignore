@@ -1,0 +1,8 @@
+.git
+node_modules
+npm_build
+src/proof-of-concept
+src/userbase-js
+test
+docs
+cypress

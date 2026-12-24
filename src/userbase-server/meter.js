@@ -11,7 +11,7 @@ const MAX_METER_ATTEMPTS = 3
 // Most users of an app have a similar data footprint, so it makes most sense
 // to optimize metering by metering users concurrently and metering all other
 // data synchronously when we only have one choice (DDB concurrent reads are throttled)
-const MAX_BATCH_SIZE = 200
+const MAX_BATCH_SIZE = Number(process.env.USERBASE_METER_MAX_BATCH_SIZE) || 10
 
 // TODO: a queue for all DDB operations so the meter process isn't
 // limited to a single bottleneck (metering users is the current bottleneck)
