@@ -2,16 +2,33 @@ import logger from './logger'
 import setup from './setup'
 import connection from './connection'
 import dbController from './db'
+import cache from './cache'
 import { estimateSizeOfDdbItem, wait } from './utils'
 
-const TIME_SINCE_LAST_METER = 1000 * 60 * 60 * 12 // 12 hours
+const DEFAULT_TIME_SINCE_LAST_METER = 1000 * 60 * 60 * 24 * 7 // 7 days
 
 const MAX_METER_ATTEMPTS = 3
 
 // Most users of an app have a similar data footprint, so it makes most sense
 // to optimize metering by metering users concurrently and metering all other
 // data synchronously when we only have one choice (DDB concurrent reads are throttled)
-const MAX_BATCH_SIZE = 200
+const DEFAULT_MAX_BATCH_SIZE = 10
+
+const getTimeSinceLastMeterMs = () => {
+  if (process.env.USERBASE_METER_INTERVAL_MS !== undefined) {
+    const parsed = Number(process.env.USERBASE_METER_INTERVAL_MS)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  return DEFAULT_TIME_SINCE_LAST_METER
+}
+
+const getMaxBatchSize = () => {
+  if (process.env.USERBASE_METER_MAX_BATCH_SIZE !== undefined) {
+    const parsed = Number(process.env.USERBASE_METER_MAX_BATCH_SIZE)
+    if (Number.isFinite(parsed) && parsed >= 1) return Math.floor(parsed)
+  }
+  return DEFAULT_MAX_BATCH_SIZE
+}
 
 // TODO: a queue for all DDB operations so the meter process isn't
 // limited to a single bottleneck (metering users is the current bottleneck)
@@ -40,7 +57,7 @@ const skipMeter = (start, objToMeter, type, logChildObject) => {
 
     if (objToMeter['size'] > 0) {
       const lastMetered = new Date(objToMeter['last-metered'])
-      if (objToMeter['skip-meter'] || ((start - lastMetered) < TIME_SINCE_LAST_METER)) {
+      if (objToMeter['skip-meter'] || ((start - lastMetered) < getTimeSinceLastMeterMs())) {
         logger.child(logChildObject).debug('Skipping ' + type)
         return true
       }
@@ -119,27 +136,53 @@ const meterTransactions = async (userDb) => {
   return transactionLogSize
 }
 
-const storeDatabaseSizes = async (dbId, size, transactionLogSize, dbStatesSize, filesSize, lastMetered) => {
+const storeDatabaseSizes = async (
+  dbId,
+  size,
+  transactionLogSize,
+  dbStatesSize,
+  filesSize,
+  lastMetered,
+  lastMeteredSeqNo,
+  lastMeteredBundleSeqNo,
+  lastBundleCleanupSeqNo
+) => {
+  let updateExpression = 'SET #size = :size, #transactionLogSize = :transactionLogSize, #dbStatesSize = :dbStatesSize, #filesSize = :filesSize, #lastMetered = :lastMetered, #lastMeteredSeqNo = :lastMeteredSeqNo, #lastMeteredBundleSeqNo = :lastMeteredBundleSeqNo'
+  const expressionAttributeNames = {
+    '#dbId': 'database-id',
+    '#size': 'size',
+    '#transactionLogSize': 'transaction-log-size',
+    '#dbStatesSize': 'db-states-size',
+    '#filesSize': 'files-size',
+    '#lastMetered': 'last-metered',
+    '#lastMeteredSeqNo': 'last-metered-seq-no',
+    '#lastMeteredBundleSeqNo': 'last-metered-bundle-seq-no',
+  }
+  const expressionAttributeValues = {
+    ':size': size,
+    ':transactionLogSize': transactionLogSize,
+    ':dbStatesSize': dbStatesSize,
+    ':filesSize': filesSize,
+    ':lastMetered': new Date(lastMetered).toISOString(),
+    ':lastMeteredSeqNo': lastMeteredSeqNo,
+    ':lastMeteredBundleSeqNo': lastMeteredBundleSeqNo,
+  }
+
+  if (lastBundleCleanupSeqNo !== undefined) {
+    updateExpression += ', #lastBundleCleanupSeqNo = :lastBundleCleanupSeqNo'
+    expressionAttributeNames['#lastBundleCleanupSeqNo'] = 'last-bundle-cleanup-seq-no'
+    expressionAttributeValues[':lastBundleCleanupSeqNo'] = lastBundleCleanupSeqNo
+  }
+
   await connection.ddbClient().update({
     TableName: setup.databaseTableName,
     Key: {
       'database-id': dbId
     },
-    UpdateExpression: 'SET #size = :size, #transactionLogSize = :transactionLogSize, #dbStatesSize = :dbStatesSize, #filesSize = :filesSize, #lastMetered = :lastMetered',
-    ExpressionAttributeNames: {
-      '#size': 'size',
-      '#transactionLogSize': 'transaction-log-size',
-      '#dbStatesSize': 'db-states-size',
-      '#filesSize': 'files-size',
-      '#lastMetered': 'last-metered',
-    },
-    ExpressionAttributeValues: {
-      ':size': size,
-      ':transactionLogSize': transactionLogSize,
-      ':dbStatesSize': dbStatesSize,
-      ':filesSize': filesSize,
-      ':lastMetered': new Date(lastMetered).toISOString()
-    }
+    UpdateExpression: updateExpression,
+    ConditionExpression: 'attribute_exists(#dbId)',
+    ExpressionAttributeNames: expressionAttributeNames,
+    ExpressionAttributeValues: expressionAttributeValues,
   }).promise()
 }
 
@@ -155,9 +198,48 @@ const meterDatabase = async (nightlyId, userDb) => {
   if (database && userDb['user-id'] === database['owner-id']) {
     logChildObject.isOwner = true
 
+    const currentSeqNo = typeof database['next-seq-number'] === 'number' ? database['next-seq-number'] : 0
+    const currentBundleSeqNo = typeof database['bundle-seq-no'] === 'number' ? database['bundle-seq-no'] : 0
+
+    let bundleCleanupDeleted = false
+    let newLastBundleCleanupSeqNo
+    if (currentBundleSeqNo > 0 && database['last-bundle-cleanup-seq-no'] !== currentBundleSeqNo) {
+      try {
+        const cleanupResult = await dbController.cleanupSupersededBundles(userDb['database-id'])
+        if (cleanupResult && cleanupResult.deletedCount > 0) {
+          bundleCleanupDeleted = true
+        }
+        if (cleanupResult && cleanupResult.allSupersededCleaned && !cleanupResult.dryRun && !cleanupResult.skipped) {
+          newLastBundleCleanupSeqNo = currentBundleSeqNo
+        }
+      } catch (e) {
+        logger.child({ err: e, ...logChildObject }).warn('Error cleaning up superseded bundles during nightly meter')
+      }
+    }
+
+    const hasValidStoredSizes =
+      typeof database['size'] === 'number' &&
+      typeof database['transaction-log-size'] === 'number' &&
+      typeof database['db-states-size'] === 'number' &&
+      typeof database['files-size'] === 'number'
+
+    const seqNoUnchanged = hasValidStoredSizes && database['last-metered-seq-no'] === currentSeqNo
+    const bundleUnchanged =
+      hasValidStoredSizes &&
+      !bundleCleanupDeleted &&
+      database['last-metered-bundle-seq-no'] === currentBundleSeqNo &&
+      seqNoUnchanged
+
+    // Transactions only grow when next-seq-number increments; database-states only change when bundle-seq-no
+    // changes or superseded bundles are cleaned up. Files bucket can receive uncompleted uploadFileChunk
+    // uploads without advancing next-seq-number, so always meter files S3 prefix.
     const [transactionLogSize, dbStatesSize, filesSize] = await Promise.all([
-      meterTransactions(userDb),
-      meterS3Objects(setup.getDbStatesBucketName(), userDb['database-id']),
+      seqNoUnchanged
+        ? Promise.resolve(database['transaction-log-size'])
+        : meterTransactions(userDb),
+      bundleUnchanged
+        ? Promise.resolve(database['db-states-size'])
+        : meterS3Objects(setup.getDbStatesBucketName(), userDb['database-id']),
       meterS3Objects(setup.getFilesBucketName(), userDb['database-id']),
     ])
 
@@ -166,11 +248,32 @@ const meterDatabase = async (nightlyId, userDb) => {
     logChildObject.transactionLogSize = transactionLogSize
     logChildObject.dbStatesSize = dbStatesSize
     logChildObject.filesSize = filesSize
+    logChildObject.skippedTransactionsMeter = seqNoUnchanged
+    logChildObject.skippedDbStatesMeter = bundleUnchanged
 
-    try {
-      await storeDatabaseSizes(userDb['database-id'], totalDatabaseSize, transactionLogSize, dbStatesSize, filesSize, start)
-    } catch (e) {
-      logger.child({ timeToMeter: Date.now() - start, err: e, ...logChildObject }).warn('Error metering database')
+    const needsStore =
+      !seqNoUnchanged ||
+      !bundleUnchanged ||
+      filesSize !== database['files-size'] ||
+      totalDatabaseSize !== database['size'] ||
+      newLastBundleCleanupSeqNo !== undefined
+
+    if (needsStore) {
+      try {
+        await storeDatabaseSizes(
+          userDb['database-id'],
+          totalDatabaseSize,
+          transactionLogSize,
+          dbStatesSize,
+          filesSize,
+          start,
+          currentSeqNo,
+          currentBundleSeqNo,
+          newLastBundleCleanupSeqNo
+        )
+      } catch (e) {
+        logger.child({ timeToMeter: Date.now() - start, err: e, ...logChildObject }).warn('Error metering database')
+      }
     }
   }
 
@@ -262,7 +365,7 @@ const meterApp = async (nightlyId, app) => {
 
   logger.child(logChildObject).debug('Metering app')
 
-  // meter all app's users
+  // meter all app's users (fetch full user items so estimateSizeOfDdbItem measures full record size accurately)
   const params = {
     TableName: setup.usersTableName,
     IndexName: setup.appIdIndex,
@@ -278,7 +381,7 @@ const meterApp = async (nightlyId, app) => {
   const ddbClient = connection.ddbClient()
 
   const ddbQuery = (params) => ddbClient.query(params).promise()
-  const action = (users) => controlledMeter(users, meterUser, nightlyId, MAX_BATCH_SIZE)
+  const action = (users) => controlledMeter(users, meterUser, nightlyId, getMaxBatchSize())
   const totalDataStoredByApp = await ddbWhileLoop(params, ddbQuery, action) + estimateSizeOfDdbItem(app)
 
   try {
@@ -295,6 +398,7 @@ const meterApp = async (nightlyId, app) => {
       { ':appId': app['app-id'] },
       logChildObject,
     )
+    cache.invalidateApp(app['app-id'])
     logger.child({ timeToMeter: Date.now() - start, totalDataStoredByApp, ...logChildObject }).debug('Finished metering app')
   } catch (e) {
     logger.child({ timeToMeter: Date.now() - start, err: e, ...logChildObject }).warn('Error metering app')
@@ -346,6 +450,7 @@ const meterAdmin = async (nightlyId, admin) => {
       { ':adminId': admin['admin-id'] },
       logChildObject,
     )
+    cache.invalidateAdmin(admin['admin-id'])
     logger.child({ timeToMeter: Date.now() - start, ...logChildObject }).info('Finished metering admin')
   } catch (e) {
     logger.child({ timeToMeter: Date.now() - start, err: e, ...logChildObject }).warn('Error metering admin')
@@ -393,5 +498,11 @@ const meter = async (nightlyId, attempt = 1) => {
     }
   }
 }
+
+meter.meterDatabase = meterDatabase
+meter.meterApp = meterApp
+meter.meterUser = meterUser
+meter.getTimeSinceLastMeterMs = getTimeSinceLastMeterMs
+meter.getMaxBatchSize = getMaxBatchSize
 
 export default meter

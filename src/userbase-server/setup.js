@@ -616,6 +616,11 @@ async function sendEmail(to, subject, body) {
 async function setupEc2PeerDiscovery() {
   if (!peers.ipAddresses) peers.ipAddresses = []
 
+  if (process.env.USERBASE_DISABLE_PEER_DISCOVERY === '1') {
+    logger.info('EC2 peer discovery disabled via USERBASE_DISABLE_PEER_DISCOVERY')
+    return
+  }
+
   const thisInstanceId = await thisEc2InstanceId()
   if (thisInstanceId) {
     const ec2 = new aws.EC2({ apiVersion: '2016-11-15', httpOptions: { agent: connection.httpsAgent } })
@@ -692,3 +697,5 @@ async function getEc2Peers(ec2, stackName, thisInstanceId) {
     return null
   }
 }
+
+exports.setupEc2PeerDiscovery = setupEc2PeerDiscovery

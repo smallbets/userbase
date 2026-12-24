@@ -1,3 +1,4 @@
+import WebSocket from 'ws'
 import connection from './connection'
 import setup from './setup'
 import uuidv4 from 'uuid/v4'
@@ -6,6 +7,15 @@ import logger from './logger'
 import { estimateSizeOfDdbItem, clientCanReadAndWriteBundleChunks } from './utils'
 import statusCodes from './statusCodes'
 import { getUserMetadataByUserId } from './user'
+import peers from './peers'
+
+const MAX_HIGHEST_SEQ_NO_ENTRIES = 50000
+
+const canSkipRedundantPush = () => (
+  process.env.USERBASE_DISABLE_SKIP_REDUNDANT_PUSH !== '1' &&
+  process.env.USERBASE_DISABLE_PEER_DISCOVERY === '1' &&
+  (!peers.ipAddresses || peers.ipAddresses.length === 0)
+)
 
 const SECONDS_BEFORE_ROLLBACK_GAP_TRIGGERED = 30 * 1000
 const TRANSACTION_SIZE_BUNDLE_TRIGGER = 1024 * 50 // 50 KB
@@ -88,6 +98,8 @@ class Connection {
       ownerId,
       attribution,
       shareTokenReadWritePermissions,
+      hasPendingGap: false,
+      gapGeneration: 0,
     }
   }
 
@@ -157,7 +169,9 @@ class Connection {
         payload.encryptedBundleEncryptionKey = database.encryptedBundleEncryptionKey
         logChildObject.waitForFullBundle = true
 
-        this.pushBundleChunks(database, databaseId, logChildObject)
+        this.pushBundleChunks(database, databaseId, logChildObject).catch(err => {
+          logger.child({ ...logChildObject, err }).warn('Failed to push bundle chunks')
+        })
         const writers = database.attribution && await db.getBundleWriters(databaseId, bundleSeqNo)
 
         if (writers) {
@@ -185,15 +199,20 @@ class Connection {
     }
 
     const ddbTransactionLog = []
+    const gapGenAtStart = database.gapGeneration || 0
+    let gapInSeqNo = false
     try {
       const ddbClient = connection.ddbClient()
-      let gapInSeqNo = false
 
       do {
         let transactionLogResponse = await ddbClient.query(params).promise()
 
         if (transactionLogResponse.Items.length) {
           const lastSeqNoInBatch = transactionLogResponse.Items[transactionLogResponse.Items.length - 1]['sequence-no']
+
+          if (typeof lastSeqNoInBatch === 'number') {
+            Connections.recordHighestKnownSeqNo(databaseId, lastSeqNoInBatch)
+          }
 
           if (database.lastSeqNo < lastSeqNoInBatch) {
 
@@ -218,6 +237,8 @@ class Connection {
                 }
               } else if (gapInSeqNo) {
                 // at this point must stop querying for more transactions
+                database.hasPendingGap = true
+                database.gapGeneration = (database.gapGeneration || 0) + 1
                 continue
               }
 
@@ -353,10 +374,18 @@ class Connection {
           })
           .info('Sent initial transactions to client')
       }
+
+      if (!gapInSeqNo && !params.ExclusiveStartKey && (database.gapGeneration || 0) === gapGenAtStart) {
+        database.hasPendingGap = false
+      }
       return
     }
 
     this.sendPayload(payload, ddbTransactionLog, database)
+
+    if (!gapInSeqNo && !params.ExclusiveStartKey && (database.gapGeneration || 0) === gapGenAtStart) {
+      database.hasPendingGap = false
+    }
   }
 
   async rollback(lastSeqNo, thisSeqNo, databaseId, ddbClient) {
@@ -468,11 +497,18 @@ class Connection {
   async pushBundleChunks(database, databaseId, logChildObject) {
     const { dbNameHash, isOwner, bundleSeqNo, bundleId, numChunks } = database
 
+    const isSocketOpen = () => this.socket && (this.socket.readyState === undefined || this.socket.readyState === WebSocket.OPEN)
+
     // send chunks in batches of BUNDLE_CHUNK_BATCH_SIZE
     let batch = []
     let payloads = []
 
     for (let chunkNo = 0; chunkNo < numChunks; chunkNo++) {
+      if (batch.length === 0 && !isSocketOpen()) {
+        logger.child({ ...logChildObject, chunkNo }).debug('Socket closed before fetching bundle chunk batch; aborting bundle push')
+        return
+      }
+
       const payload = {
         route: 'DownloadBundleChunk',
         dbId: databaseId,
@@ -492,13 +528,18 @@ class Connection {
         const chunks = await Promise.all(batch)
 
         for (let j = 0; j < payloads.length; j++) {
+          if (!isSocketOpen()) {
+            logger.child({ ...logChildObject, chunkNo: payloads[j].chunkNo }).debug('Socket closed before sending bundle chunk; aborting bundle push')
+            return
+          }
+
           const payloadWithChunk = payloads[j]
           payloadWithChunk.chunk = chunks[j]
           this.socket.send(JSON.stringify(payloadWithChunk))
 
           logger
             .child({ ...logChildObject, ...payloadWithChunk, chunk: undefined })
-            .info('Sent bundle chunk to client')
+            .debug('Sent bundle chunk to client')
         }
 
         batch = []
@@ -578,9 +619,33 @@ export default class Connections {
     return conn.databases[databaseId] && conn.databases[databaseId].shareTokenReadWritePermissions
   }
 
+  static recordHighestKnownSeqNo(dbId, seqNo) {
+    if (!dbId || typeof seqNo !== 'number' || !Number.isFinite(seqNo)) return
+    const map = Connections.highestKnownSeqNo
+    const prev = map.get(dbId)
+    if (prev !== undefined && prev >= seqNo) return
+    if (prev !== undefined) map.delete(dbId)
+    map.set(dbId, seqNo)
+    if (map.size > MAX_HIGHEST_SEQ_NO_ENTRIES) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey !== undefined) map.delete(oldestKey)
+    }
+  }
+
+  static getHighestKnownSeqNo(dbId) {
+    if (!dbId) return 0
+    return Connections.highestKnownSeqNo.get(dbId) || 0
+  }
+
   static push(transaction) {
     const dbId = transaction['database-id']
+    const txSeqNo = transaction['sequence-no']
+    Connections.recordHighestKnownSeqNo(dbId, txSeqNo)
+
     if (!Connections.sockets || !Connections.sockets[dbId]) return
+
+    const skipRedundantPushEnabled = canSkipRedundantPush()
+    const highestKnownSeqNo = Connections.getHighestKnownSeqNo(dbId)
 
     for (const connectionId in Connections.sockets[dbId]) {
       const userId = Connections.sockets[dbId][connectionId]
@@ -588,9 +653,20 @@ export default class Connections {
       if (Connections.sockets[userId] && Connections.sockets[userId][connectionId]) {
         const conn = Connections.sockets[userId][connectionId]
         const database = conn.databases[dbId]
+        if (!database) continue
+
+        const prevLastSeqNo = database.lastSeqNo
+        const hadPendingGap = Boolean(database.hasPendingGap)
+
+        if (txSeqNo > prevLastSeqNo + 1) {
+          database.hasPendingGap = true
+          database.gapGeneration = (database.gapGeneration || 0) + 1
+        }
+
+        let sentContiguous = false
 
         // don't need to requery DDB if sending transaction with the next sequence no
-        if (database && transaction['sequence-no'] === database.lastSeqNo + 1) {
+        if (database.init && txSeqNo === prevLastSeqNo + 1) {
           const payload = {
             route: 'ApplyTransactions',
             dbId,
@@ -603,10 +679,24 @@ export default class Connections {
           }
 
           conn.sendPayload(payload, [transaction], database)
+          sentContiguous = database.lastSeqNo === txSeqNo
         }
 
-        // requery DDB anyway in case there are any lingering transactions that need to get pushed out
-        conn.push(dbId)
+        // Only skip requerying DDB when in single-instance mode (no remote peers),
+        // we sent the exact next contiguous transaction with no pending gap, AND
+        // no higher sequence number has been allocated/committed/observed for this DB.
+        if (
+          skipRedundantPushEnabled &&
+          sentContiguous &&
+          !hadPendingGap &&
+          !database.hasPendingGap &&
+          txSeqNo >= highestKnownSeqNo
+        ) {
+          continue
+        }
+
+        // requery DDB in case there are any lingering transactions that need to get pushed out
+        Promise.resolve(conn.push(dbId)).catch(() => {})
       }
     }
   }
@@ -662,14 +752,22 @@ export default class Connections {
     if (!Connections.sockets || !Connections.sockets[userId]) return
 
     for (const conn of Object.values(Connections.sockets[userId])) {
-      conn.socket.close()
+      if (conn && conn.socket && typeof conn.socket.close === 'function') {
+        conn.socket.close()
+      }
     }
   }
 
   static closeAppsConnectedClients(appId) {
     if (!Connections.sockets || !Connections.sockets[appId]) return
 
-    for (const userId of Object.values(Connections.sockets[appId])) {
+    const userIds = new Set()
+    for (const [key, userId] of Object.entries(Connections.sockets[appId])) {
+      if (key !== 'numConnections' && typeof userId === 'string') {
+        userIds.add(userId)
+      }
+    }
+    for (const userId of userIds) {
       this.closeUsersConnectedClients(userId)
     }
   }
@@ -677,7 +775,13 @@ export default class Connections {
   static closeAdminsConnectedClients(adminId) {
     if (!Connections.sockets || !Connections.sockets[adminId]) return
 
-    for (const userId of Object.values(Connections.sockets[adminId])) {
+    const userIds = new Set()
+    for (const [key, userId] of Object.entries(Connections.sockets[adminId])) {
+      if (key !== 'numConnections' && typeof userId === 'string') {
+        userIds.add(userId)
+      }
+    }
+    for (const userId of userIds) {
       this.closeUsersConnectedClients(userId)
     }
   }
@@ -704,6 +808,14 @@ export default class Connections {
     return true
   }
 
+  static invalidateToken(userId, token) {
+    if (!Connections.sockets || !Connections.sockets[userId] || !Connections.sockets[userId].tokens) return
+    if (Connections.sockets[userId].tokens[token]) {
+      clearTimeout(Connections.sockets[userId].tokens[token])
+      delete Connections.sockets[userId].tokens[token]
+    }
+  }
+
   static cacheShareTokenReadWritePermissions(userId, validationMessage, shareTokenReadWritePermissions) {
     if (!Connections.sockets || !Connections.sockets[userId] || !Connections.sockets[userId].shareTokenValidationMessages) return
 
@@ -727,3 +839,5 @@ export default class Connections {
     return shareTokenReadWritePermissions
   }
 }
+
+Connections.highestKnownSeqNo = new Map()
