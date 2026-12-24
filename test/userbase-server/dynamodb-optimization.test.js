@@ -898,7 +898,7 @@ test('deleteUser and permanentDelete invalidate user metadata caches', async () 
   assert.strictEqual(cache.userMetadataById.get('u-bob'), undefined)
 })
 
-test('app.js uses Select=COUNT for domain whitelist and USER_ADMIN_RESULT_PROJECTION for listAppUsers', async () => {
+test('app.js uses ProjectionExpression + cache for domain whitelist and USER_ADMIN_RESULT_PROJECTION for listAppUsers', async () => {
   const alice = makeFullUser({ userId: 'u-alice', appId: 'app-1', username: 'alice' })
   const mock = createMockDdb({
     users: { 'app-1::alice': alice },
@@ -927,7 +927,7 @@ test('app.js uses Select=COUNT for domain whitelist and USER_ADMIN_RESULT_PROJEC
   const listQuery = mock.calls.find(c => c.op === 'query' && c.params.TableName === setup.usersTableName)
   assert.strictEqual(listQuery.params.ProjectionExpression, userController.USER_ADMIN_RESULT_PROJECTION.ProjectionExpression)
 
-  // Test _usingDomainWhitelist via validateOrigin (for an origin NOT in whitelist)
+  // Test cached domain whitelist via validateOrigin (for an origin NOT in whitelist)
   mock.calls.length = 0
   let rejected = false
   try {
@@ -937,8 +937,14 @@ test('app.js uses Select=COUNT for domain whitelist and USER_ADMIN_RESULT_PROJEC
     assert.strictEqual(e.status, 403)
   }
   assert.strictEqual(rejected, true)
-  const wlQuery = mock.calls.find(c => c.op === 'query' && c.params.TableName === setup.domainWhitelistTableName)
-  assert.strictEqual(wlQuery.params.Select, 'COUNT', '_usingDomainWhitelist should use Select=COUNT')
+  const wlQueries = mock.calls.filter(c => c.op === 'query' && c.params.TableName === setup.domainWhitelistTableName)
+  assert.strictEqual(wlQueries.length, 1, 'Cold validateOrigin should issue a single projected query')
+  assert.strictEqual(wlQueries[0].params.ProjectionExpression, '#domain')
+  assert.strictEqual(mock.calls.filter(c => c.op === 'get').length, 0, 'Should not issue redundant GetItem')
+
+  // Warm validateOrigin should hit 0 DynamoDB calls
+  await appController.validateOrigin('app-1', 'https://allowed.com')
+  assert.strictEqual(mock.calls.length, 1, 'Warm validateOrigin should issue 0 DynamoDB calls')
 })
 
 test('purge.js uses FilterExpression on scans, ProjectionExpression on queries, and invalidates caches', async () => {
