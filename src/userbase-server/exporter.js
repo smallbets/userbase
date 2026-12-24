@@ -23,7 +23,44 @@ const SAAS_ADMIN_FIELDS_TO_STRIP = [
   'export-frozen-at',
 ]
 
+const DEFAULT_CONCURRENCY = 25
+const USER_DB_BATCH_SIZE = 500
+const DATABASE_BATCH_SIZE = 500
+const TRANSACTION_BATCH_SIZE = 1000
+const USER_PROGRESS_INTERVAL = 5000
+const DB_PROGRESS_INTERVAL = 5000
+const BLOB_PROGRESS_INTERVAL = 2000
+
 const nowEpochSeconds = () => Math.floor(Date.now() / 1000)
+
+const normalizeConcurrency = (value, fallback) => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 1) return fallback
+  return Math.floor(n)
+}
+
+const runWithConcurrency = async (items, concurrency, workerFn) => {
+  if (!items || !items.length) return
+  const workerCount = Math.min(normalizeConcurrency(concurrency, 1), items.length)
+  let nextIndex = 0
+  let firstError = null
+
+  const runWorker = async () => {
+    while (!firstError && nextIndex < items.length) {
+      const idx = nextIndex
+      nextIndex += 1
+      try {
+        await workerFn(items[idx], idx)
+      } catch (err) {
+        if (!firstError) firstError = err
+        return
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+  if (firstError) throw firstError
+}
 
 const queryAll = async (ddbClient, baseParams) => {
   const items = []
@@ -128,6 +165,8 @@ const getCacheFilePath = (cacheDir, bucket, key) => {
   return path.join(cacheDir, shard, digest)
 }
 
+let tmpCacheSeq = 0
+
 const fetchBlobWithOptionalCache = async (s3Client, sourceBucket, key, cacheDir, stats) => {
   if (cacheDir) {
     const cacheFile = getCacheFilePath(cacheDir, sourceBucket, key)
@@ -147,7 +186,8 @@ const fetchBlobWithOptionalCache = async (s3Client, sourceBucket, key, cacheDir,
   if (cacheDir) {
     const cacheFile = getCacheFilePath(cacheDir, sourceBucket, key)
     fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
-    const tmpCacheFile = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
+    tmpCacheSeq += 1
+    const tmpCacheFile = `${cacheFile}.${process.pid}.${Date.now()}.${tmpCacheSeq}.tmp`
     fs.writeFileSync(tmpCacheFile, body)
     fs.renameSync(tmpCacheFile, cacheFile)
   }
@@ -223,11 +263,33 @@ const exportTenantToSqlite = async (options) => {
     gzipOutputPath,
     cacheDir,
     includeSessions = true,
-    concurrency = 8,
+    includeBundledTransactions = false,
+    concurrency,
+    userConcurrency,
+    dbConcurrency,
+    blobConcurrency,
+    onProgress = null,
   } = options || {}
 
   if (!requestedAdminId && !requestedEmail) {
     throw new Error('exportTenantToSqlite requires either adminId or email')
+  }
+
+  const defaultPoolConcurrency = concurrency !== undefined
+    ? normalizeConcurrency(concurrency, DEFAULT_CONCURRENCY)
+    : DEFAULT_CONCURRENCY
+  const effectiveUserConcurrency = normalizeConcurrency(userConcurrency, defaultPoolConcurrency)
+  const effectiveDbConcurrency = normalizeConcurrency(dbConcurrency, defaultPoolConcurrency)
+  const effectiveBlobConcurrency = normalizeConcurrency(blobConcurrency, defaultPoolConcurrency)
+
+  const emitProgress = (event) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(event)
+      } catch {
+        // Never abort an export because of a progress listener error
+      }
+    }
   }
 
   const tables = Object.assign({}, getDefaultTableNames(), customTables || {})
@@ -299,6 +361,7 @@ const exportTenantToSqlite = async (options) => {
     dbStateBlobs: 0,
     fileBlobs: 0,
     skippedSupersededDbStateBlobs: 0,
+    skippedUnbundledDbStateListings: 0,
     skippedExpiredUserDatabases: 0,
     skippedExpiredSessions: 0,
   }
@@ -306,28 +369,50 @@ const exportTenantToSqlite = async (options) => {
   try {
     schema.initializeSchema(targetDb)
 
-    const insertRowForTable = (spec, item) => {
-      const row = codec.serializeItemForTable(spec, item)
-      const cols = spec.allCols.map(c => c.col).concat(['data_json'])
-      const placeholders = cols.map(() => '?').join(', ')
-      const sql = `INSERT OR REPLACE INTO ${spec.sqlTable} (${cols.join(', ')}) VALUES (${placeholders})`
-      targetDb.prepare(sql).run(...cols.map(c => row[c]))
-    }
-
-    const insertManyForTable = (spec, items) => {
-      if (!items.length) return
+    const tableInsertHelpers = new Map()
+    const getTableInsertHelper = (spec) => {
+      let helper = tableInsertHelpers.get(spec.sqlTable)
+      if (helper) return helper
       const cols = spec.allCols.map(c => c.col).concat(['data_json'])
       const placeholders = cols.map(() => '?').join(', ')
       const stmt = targetDb.prepare(
         `INSERT OR REPLACE INTO ${spec.sqlTable} (${cols.join(', ')}) VALUES (${placeholders})`
       )
-      const tx = targetDb.transaction((list) => {
+      const insertManyTx = targetDb.transaction((list) => {
+        const vals = new Array(cols.length)
         for (let i = 0; i < list.length; i++) {
           const row = codec.serializeItemForTable(spec, list[i])
-          stmt.run(...cols.map(c => row[c]))
+          for (let c = 0; c < cols.length; c++) {
+            vals[c] = row[cols[c]]
+          }
+          stmt.run(...vals)
         }
       }).immediate
-      tx(items)
+      helper = {
+        insertOne: (item) => {
+          const row = codec.serializeItemForTable(spec, item)
+          const vals = new Array(cols.length)
+          for (let c = 0; c < cols.length; c++) {
+            vals[c] = row[cols[c]]
+          }
+          stmt.run(...vals)
+        },
+        insertMany: (items) => {
+          if (!items.length) return
+          insertManyTx(items)
+        },
+      }
+      tableInsertHelpers.set(spec.sqlTable, helper)
+      return helper
+    }
+
+    const insertRowForTable = (spec, item) => {
+      getTableInsertHelper(spec).insertOne(item)
+    }
+
+    const insertManyForTable = (spec, items) => {
+      if (!items.length) return
+      getTableInsertHelper(spec).insertMany(items)
     }
 
     const insertBlobStmt = targetDb.prepare(
@@ -442,11 +527,21 @@ const exportTenantToSqlite = async (options) => {
       counts.deletedUsers = tenantDeletedUsers.length
     }
 
-    // 5. User-databases per user (deduplicating unique database-ids)
+    // 5. User-databases per user (bounded concurrency, deduplicating unique database-ids)
+    const userDatabasesSpec = schema.resolveTableSpec('user-databases')
     const uniqueDatabaseIds = new Set()
-    const allUserIdList = Array.from(allUserIds)
-    for (let i = 0; i < allUserIdList.length; i++) {
-      const userId = allUserIdList[i]
+    const allUserIdList = Array.from(allUserIds).sort()
+    let pendingUserDbs = []
+    let processedUsers = 0
+
+    const flushPendingUserDbs = () => {
+      if (!pendingUserDbs.length) return
+      const batch = pendingUserDbs
+      pendingUserDbs = []
+      insertManyForTable(userDatabasesSpec, batch)
+    }
+
+    await runWithConcurrency(allUserIdList, effectiveUserConcurrency, async (userId) => {
       const userDbs = await queryAll(ddbClient, {
         TableName: tables.userDatabases,
         KeyConditionExpression: '#userId = :userId',
@@ -454,71 +549,131 @@ const exportTenantToSqlite = async (options) => {
         ExpressionAttributeValues: { ':userId': userId },
       })
 
-      const activeUserDbs = []
       for (let j = 0; j < userDbs.length; j++) {
         const udb = userDbs[j]
         if (typeof udb.ttl === 'number' && udb.ttl <= nowSec) {
           counts.skippedExpiredUserDatabases += 1
           continue
         }
-        activeUserDbs.push(udb)
+        pendingUserDbs.push(udb)
+        counts.userDatabases += 1
         if (udb['database-id']) {
           uniqueDatabaseIds.add(udb['database-id'])
         }
       }
 
-      insertManyForTable(schema.resolveTableSpec('user-databases'), activeUserDbs)
-      counts.userDatabases += activeUserDbs.length
+      if (pendingUserDbs.length >= USER_DB_BATCH_SIZE) {
+        flushPendingUserDbs()
+      }
+
+      processedUsers += 1
+      if (processedUsers % USER_PROGRESS_INTERVAL === 0 || processedUsers === allUserIdList.length) {
+        emitProgress({
+          phase: 'users',
+          completed: processedUsers,
+          total: allUserIdList.length,
+          userDatabases: counts.userDatabases,
+          uniqueDatabases: uniqueDatabaseIds.size,
+          elapsedMs: Date.now() - start,
+        })
+      }
+    })
+    flushPendingUserDbs()
+
+    // 6. Unique databases + transactions + S3 database-states & files (bounded concurrency)
+    const databasesSpec = schema.resolveTableSpec('databases')
+    const transactionsSpec = schema.resolveTableSpec('transactions')
+    const dbIdsList = Array.from(uniqueDatabaseIds).sort()
+    const blobQueue = []
+    let pendingDatabases = []
+    let pendingTransactions = []
+    let processedDbs = 0
+
+    const flushPendingDatabases = () => {
+      if (!pendingDatabases.length) return
+      const batch = pendingDatabases
+      pendingDatabases = []
+      insertManyForTable(databasesSpec, batch)
     }
 
-    // 6. Unique databases + transactions + S3 database-states & files
-    const dbIdsList = Array.from(uniqueDatabaseIds)
-    const blobQueue = []
+    const flushPendingTransactions = () => {
+      if (!pendingTransactions.length) return
+      const batch = pendingTransactions
+      pendingTransactions = []
+      insertManyForTable(transactionsSpec, batch)
+    }
 
-    for (let i = 0; i < dbIdsList.length; i++) {
-      const databaseId = dbIdsList[i]
+    await runWithConcurrency(dbIdsList, effectiveDbConcurrency, async (databaseId) => {
       const dbRes = await ddbClient.get({
         TableName: tables.databases,
         Key: { 'database-id': databaseId },
       }).promise()
 
       const dbItem = dbRes && dbRes.Item
-      if (dbItem) {
-        insertRowForTable(schema.resolveTableSpec('databases'), dbItem)
-        counts.databases += 1
-      }
-
       const bundleSeqNo = dbItem ? dbItem['bundle-seq-no'] : undefined
+      const hasActiveBundle = typeof bundleSeqNo === 'number' && Number.isFinite(bundleSeqNo) && bundleSeqNo > 0
 
-      // Transactions for this database
-      const transactions = await queryAll(ddbClient, {
-        TableName: tables.transactions,
-        KeyConditionExpression: '#dbId = :dbId',
-        ExpressionAttributeNames: { '#dbId': 'database-id' },
-        ExpressionAttributeValues: { ':dbId': databaseId },
-      })
-      insertManyForTable(schema.resolveTableSpec('transactions'), transactions)
-      counts.transactions += transactions.length
-
-      // Active S3 database-states objects (seqNo >= bundle-seq-no)
-      const stateObjects = await listAllS3Objects(s3Client, buckets.dbStates, `${databaseId}/`)
-      for (let s = 0; s < stateObjects.length; s++) {
-        const obj = stateObjects[s]
-        if (!isDatabaseStateKeyActive(obj.Key, databaseId, bundleSeqNo)) {
-          counts.skippedSupersededDbStateBlobs += 1
-          continue
+      // Only fetch post-bundle transactions for bundled DBs unless includeBundledTransactions is explicitly set
+      const txQueryParams = (!includeBundledTransactions && hasActiveBundle)
+        ? {
+          TableName: tables.transactions,
+          KeyConditionExpression: '#dbId = :dbId and #seqNo > :bundleSeqNo',
+          ExpressionAttributeNames: { '#dbId': 'database-id', '#seqNo': 'sequence-no' },
+          ExpressionAttributeValues: { ':dbId': databaseId, ':bundleSeqNo': bundleSeqNo },
         }
-        blobQueue.push({
-          sourceBucket: buckets.dbStates,
-          targetBucket: 'database-states',
-          key: obj.Key,
-          lastModified: obj.LastModified ? new Date(obj.LastModified).toISOString() : new Date().toISOString(),
-          kind: 'dbState',
-        })
+        : {
+          TableName: tables.transactions,
+          KeyConditionExpression: '#dbId = :dbId',
+          ExpressionAttributeNames: { '#dbId': 'database-id' },
+          ExpressionAttributeValues: { ':dbId': databaseId },
+        }
+
+      // Skip listing database-states S3 prefix for unbundled DBs (clients never fetch bundles without bundle-seq-no)
+      const [transactions, stateObjects, fileObjects] = await Promise.all([
+        queryAll(ddbClient, txQueryParams),
+        hasActiveBundle
+          ? listAllS3Objects(s3Client, buckets.dbStates, `${databaseId}/`)
+          : Promise.resolve(null),
+        listAllS3Objects(s3Client, buckets.files, `${databaseId}/`),
+      ])
+
+      if (dbItem) {
+        pendingDatabases.push(dbItem)
+        counts.databases += 1
+        if (pendingDatabases.length >= DATABASE_BATCH_SIZE) {
+          flushPendingDatabases()
+        }
       }
 
-      // S3 files objects
-      const fileObjects = await listAllS3Objects(s3Client, buckets.files, `${databaseId}/`)
+      if (transactions.length) {
+        for (let t = 0; t < transactions.length; t++) {
+          pendingTransactions.push(transactions[t])
+        }
+        counts.transactions += transactions.length
+        if (pendingTransactions.length >= TRANSACTION_BATCH_SIZE) {
+          flushPendingTransactions()
+        }
+      }
+
+      if (stateObjects === null) {
+        counts.skippedUnbundledDbStateListings += 1
+      } else {
+        for (let s = 0; s < stateObjects.length; s++) {
+          const obj = stateObjects[s]
+          if (!isDatabaseStateKeyActive(obj.Key, databaseId, bundleSeqNo)) {
+            counts.skippedSupersededDbStateBlobs += 1
+            continue
+          }
+          blobQueue.push({
+            sourceBucket: buckets.dbStates,
+            targetBucket: 'database-states',
+            key: obj.Key,
+            lastModified: obj.LastModified ? new Date(obj.LastModified).toISOString() : new Date().toISOString(),
+            kind: 'dbState',
+          })
+        }
+      }
+
       for (let f = 0; f < fileObjects.length; f++) {
         const obj = fileObjects[f]
         blobQueue.push({
@@ -529,32 +684,54 @@ const exportTenantToSqlite = async (options) => {
           kind: 'file',
         })
       }
-    }
 
-    // Fetch S3 blobs with bounded concurrency and write into SQLite blobs table
-    const workerCount = Math.max(1, Math.min(concurrency, blobQueue.length || 1))
-    let nextIdx = 0
-    const runBlobWorker = async () => {
-      while (nextIdx < blobQueue.length) {
-        const idx = nextIdx
-        nextIdx += 1
-        const task = blobQueue[idx]
-        const body = await fetchBlobWithOptionalCache(
-          s3Client,
-          task.sourceBucket,
-          task.key,
-          cacheDir,
-          stats
-        )
-        insertBlobStmt.run(task.targetBucket, task.key, body, body.length, task.lastModified)
-        if (task.kind === 'dbState') {
-          counts.dbStateBlobs += 1
-        } else {
-          counts.fileBlobs += 1
-        }
+      processedDbs += 1
+      if (processedDbs % DB_PROGRESS_INTERVAL === 0 || processedDbs === dbIdsList.length) {
+        emitProgress({
+          phase: 'databases',
+          completed: processedDbs,
+          total: dbIdsList.length,
+          transactions: counts.transactions,
+          queuedBlobs: blobQueue.length,
+          skippedUnbundledDbStateListings: counts.skippedUnbundledDbStateListings,
+          elapsedMs: Date.now() - start,
+        })
       }
-    }
-    await Promise.all(Array.from({ length: workerCount }, () => runBlobWorker()))
+    })
+    flushPendingDatabases()
+    flushPendingTransactions()
+
+    // 6b. Fetch S3 blobs with bounded concurrency, writing each directly to SQLite to bound memory
+    let processedBlobs = 0
+    await runWithConcurrency(blobQueue, effectiveBlobConcurrency, async (task) => {
+      const body = await fetchBlobWithOptionalCache(
+        s3Client,
+        task.sourceBucket,
+        task.key,
+        cacheDir,
+        stats
+      )
+      insertBlobStmt.run(task.targetBucket, task.key, body, body.length, task.lastModified)
+      if (task.kind === 'dbState') {
+        counts.dbStateBlobs += 1
+      } else {
+        counts.fileBlobs += 1
+      }
+
+      processedBlobs += 1
+      if (processedBlobs % BLOB_PROGRESS_INTERVAL === 0 || processedBlobs === blobQueue.length) {
+        emitProgress({
+          phase: 'blobs',
+          completed: processedBlobs,
+          total: blobQueue.length,
+          dbStateBlobs: counts.dbStateBlobs,
+          fileBlobs: counts.fileBlobs,
+          cacheHits: stats.cacheHits,
+          cacheMisses: stats.cacheMisses,
+          elapsedMs: Date.now() - start,
+        })
+      }
+    })
 
     // 7. Active sessions belonging strictly to this tenant (admin or tenant users)
     if (includeSessions) {
