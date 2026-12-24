@@ -30,18 +30,6 @@ const getMaxBatchSize = () => {
   return DEFAULT_MAX_BATCH_SIZE
 }
 
-const USER_METER_PROJECTION = {
-  ProjectionExpression: '#userId, #username, #appId, #size, #lastMetered, #skipMeter',
-  ExpressionAttributeNames: {
-    '#userId': 'user-id',
-    '#username': 'username',
-    '#appId': 'app-id',
-    '#size': 'size',
-    '#lastMetered': 'last-metered',
-    '#skipMeter': 'skip-meter',
-  },
-}
-
 // TODO: a queue for all DDB operations so the meter process isn't
 // limited to a single bottleneck (metering users is the current bottleneck)
 const controlledMeter = async (objectsToMeter, meterFunc, nightlyId, batchSize = 1) => {
@@ -377,13 +365,14 @@ const meterApp = async (nightlyId, app) => {
 
   logger.child(logChildObject).debug('Metering app')
 
-  // meter all app's users
+  // meter all app's users (fetch full user items so estimateSizeOfDdbItem measures full record size accurately)
   const params = {
     TableName: setup.usersTableName,
     IndexName: setup.appIdIndex,
     KeyConditionExpression: '#appId = :appId',
-    ProjectionExpression: USER_METER_PROJECTION.ProjectionExpression,
-    ExpressionAttributeNames: USER_METER_PROJECTION.ExpressionAttributeNames,
+    ExpressionAttributeNames: {
+      '#appId': 'app-id'
+    },
     ExpressionAttributeValues: {
       ':appId': app['app-id']
     }
@@ -513,7 +502,6 @@ const meter = async (nightlyId, attempt = 1) => {
 meter.meterDatabase = meterDatabase
 meter.meterApp = meterApp
 meter.meterUser = meterUser
-meter.USER_METER_PROJECTION = USER_METER_PROJECTION
 meter.getTimeSinceLastMeterMs = getTimeSinceLastMeterMs
 meter.getMaxBatchSize = getMaxBatchSize
 

@@ -1065,6 +1065,7 @@ const _incrementSeqNo = async function (transaction, databaseId) {
     const db = await ddbClient.update(incrementSeqNoParams).promise()
     transaction['sequence-no'] = db.Attributes['next-seq-number']
     transaction['creation-date'] = new Date().toISOString()
+    connections.recordHighestKnownSeqNo(databaseId, transaction['sequence-no'])
   } catch (e) {
     throw new Error(`Failed to increment sequence number with ${e}.`)
   }
@@ -1118,6 +1119,7 @@ const putTransaction = async function (transaction, userId, appId, connectionId,
       }
 
       await ddbClient.put(params).promise()
+      connections.recordHighestKnownSeqNo(databaseId, transaction['sequence-no'])
     }
   } catch (e) {
     // best effort rollback - if the rollback fails here, it will get attempted again when the transactions are read
@@ -1517,6 +1519,15 @@ exports.uploadBundleChunk = async function (req, res) {
     if (!contentLength) throw { status: statusCodes['Bad Request'], message: 'Missing chunk' }
     else if (contentLength > KB_512) throw { status: statusCodes['Bad Request'], message: 'Chunk too large' }
 
+    const database = await findDatabaseByDatabaseId(databaseId)
+    if (!database) throw { status: statusCodes['Not Found'], message: 'Database not found' }
+
+    const lastBundleSeqNo = database['bundle-seq-no']
+    if (lastBundleSeqNo >= bundleSeqNo) {
+      connections.invalidateToken(userId, databaseId + bundleSeqNo + bundleId)
+      throw { status: statusCodes['Bad Request'], message: 'Bundle sequence no must be greater than current bundle' }
+    }
+
     const chunkBuffer = await _readRequestBodyWithLimit(req, KB_512)
     const s3Key = getS3DbStateChunkKey(databaseId, bundleSeqNo, bundleId, chunkNo)
 
@@ -1560,6 +1571,7 @@ exports.completeBundleUpload = async function (userId, connectionId, databaseId,
 
     const lastBundleSeqNo = database['bundle-seq-no']
     if (lastBundleSeqNo >= bundleSeqNo) {
+      connections.invalidateToken(userId, databaseId + bundleSeqNo + bundleId)
       throw { status: statusCodes['Bad Request'], message: 'Bundle sequence no must be greater than current bundle' }
     }
 
@@ -1598,6 +1610,7 @@ exports.completeBundleUpload = async function (userId, connectionId, databaseId,
 
     const ddbClient = connection.ddbClient()
     await ddbClient.update(bundleParams).promise()
+    connections.invalidateToken(userId, databaseId + bundleSeqNo + bundleId)
 
     logger.child(logChildObject).info('Completed bundling database')
 
@@ -1608,6 +1621,9 @@ exports.completeBundleUpload = async function (userId, connectionId, databaseId,
 
     return responseBuilder.successResponse({})
   } catch (e) {
+    if (e && e.code === 'ConditionalCheckFailedException') {
+      connections.invalidateToken(userId, databaseId + Number(seqNo) + bundleId)
+    }
     logChildObject.err = e
 
     logger.child(logChildObject).warn('Failed to complete bundle upload')

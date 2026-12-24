@@ -28,12 +28,11 @@ const meter = loadModule('meter')
 const dbController = loadRawModule('db')
 const appController = loadRawModule('app')
 const adminController = loadRawModule('admin')
-const userController = loadRawModule('user')
 const stripe = loadModule('stripe')
 const connections = loadModule('ws')
 const peers = loadModule('peers')
 const purge = loadModule('purge')
-const { stringToArrayBuffer } = loadRawModule('utils')
+const { stringToArrayBuffer, estimateSizeOfDdbItem } = loadRawModule('utils')
 
 // Minimal recursive temp dir cleanup using Node v12-safe fs APIs (no fs.rmSync)
 function rmDirRecursiveSync(dirPath) {
@@ -424,10 +423,7 @@ function createMockS3(initialBuckets = {}) {
 
 const origDdbClient = connection.ddbClient
 const origS3 = setup.s3
-const origGetDbStatesBucketName = setup.getDbStatesBucketName
-const origGetFilesBucketName = setup.getFilesBucketName
 const origStripeGetClient = stripe.getClient
-const origPeerIpAddresses = peers.ipAddresses
 
 function resetGlobals(mockDdb, mockS3) {
   delete process.env.USERBASE_DISABLE_CACHE
@@ -447,6 +443,7 @@ function resetGlobals(mockDdb, mockS3) {
   diskCache.resetState()
   connections.sockets = {}
   connections.uniqueClients = {}
+  if (connections.highestKnownSeqNo) connections.highestKnownSeqNo.clear()
   peers.ipAddresses = []
 
   connection.ddbClient = mockDdb ? () => mockDdb.ddbClient : origDdbClient
@@ -576,16 +573,22 @@ test('Item 1: meterDatabase re-meters when next-seq-number or bundle-seq-no chan
   assert.strictEqual(mockDdb.state.databases['db-1']['last-metered-seq-no'], 6)
 })
 
-test('Item 1: meterApp projects minimal user fields and honors configurable interval & batch size env vars', async () => {
+test('Item 1: meterApp meters full user item accurately (no projection undercount) and honors configurable interval & batch size env vars', async () => {
+  const fullUser = {
+    'user-id': 'u-1',
+    username: 'alice',
+    'app-id': 'app-1',
+    'password-hash': 'x'.repeat(200),
+    'public-key': 'p'.repeat(400),
+    'protected-private-key': 'k'.repeat(600),
+    'ecdsa-private-key': 'secret-huge-blob-' + 'z'.repeat(800),
+    email: 'alice@example.com',
+    profile: { bio: 'Full profile payload that must be counted in user size' },
+    size: 0,
+  }
   const mockDdb = createMockDdb({
     users: {
-      'app-1::alice': {
-        'user-id': 'u-1',
-        username: 'alice',
-        'app-id': 'app-1',
-        'ecdsa-private-key': 'secret-huge-blob',
-        size: 0,
-      },
+      'app-1::alice': { ...fullUser },
     },
     apps: {
       'adm-1::my-app': {
@@ -615,8 +618,20 @@ test('Item 1: meterApp projects minimal user fields and honors configurable inte
 
   const userQuery = mockDdb.calls.find(c => c.op === 'query' && c.params.TableName === setup.usersTableName)
   assert(userQuery, 'Expected meterApp to query users table')
-  assert.strictEqual(userQuery.params.ProjectionExpression, meter.USER_METER_PROJECTION.ProjectionExpression)
-  assert.strictEqual(userQuery.params.ExpressionAttributeNames['#size'], 'size')
+  assert.strictEqual(userQuery.params.ProjectionExpression, undefined, 'meterApp must fetch full user items so estimateSizeOfDdbItem does not undercount')
+  const expectedFullUserSize = estimateSizeOfDdbItem(fullUser)
+  const projectedOnlySize = estimateSizeOfDdbItem({
+    'user-id': fullUser['user-id'],
+    username: fullUser.username,
+    'app-id': fullUser['app-id'],
+    size: fullUser.size,
+  })
+  assert(expectedFullUserSize > projectedOnlySize + 1500, 'Full user record must be substantially larger than 6 projected fields')
+  assert.strictEqual(
+    mockDdb.state.users['app-1::alice'].size,
+    expectedFullUserSize,
+    'Stored user size must include all full user item attributes (no undercounting)'
+  )
   assert.strictEqual(cache.appById.get('app-1'), undefined, 'meterApp must invalidate appById cache after storeSize')
 })
 
@@ -851,11 +866,12 @@ test('Item 2: pushBundleChunks stops fetching from S3 when socket closes and han
 // ============================================================================
 // ITEM 3: Skip Redundant Post-Write conn.push(dbId) DynamoDB Queries
 // ============================================================================
-test('Item 3: skips redundant conn.push(dbId) for contiguous writes across multiple sockets, respects kill switch, and handles gaps/out-of-order/rollbacks', async () => {
+test('Item 3: skips redundant conn.push(dbId) for contiguous writes in single-instance mode, respects kill switch, and handles gaps/out-of-order/rollbacks', async () => {
   const mockDdb = createMockDdb({
     transactions: {},
   })
   resetGlobals(mockDdb)
+  process.env.USERBASE_DISABLE_PEER_DISCOVERY = '1'
 
   const sent1 = []
   const sent2 = []
@@ -977,6 +993,128 @@ test('Item 3: skips redundant conn.push(dbId) for contiguous writes across multi
   releaseQuery()
   await inFlightPush
   assert.strictEqual(conn1.databases['db-1'].hasPendingGap, true, 'Concurrent out-of-order gap during in-flight push must keep hasPendingGap=true')
+})
+
+test('Item 3 regression: never misses committed seq 3 when seq 2 notification arrives while seq 3 notification is delayed or dropped', async () => {
+  // Scenario A: Single-instance mode (USERBASE_DISABLE_PEER_DISCOVERY=1), client at seq 1.
+  // Concurrent dbController.insert commits seq 3 in DynamoDB and pauses on await userPromise
+  // BEFORE connections.push(tx3) runs. Then seq 2 notification arrives. Client MUST receive [1, 2, 3].
+  const mockDdbA = createMockDdb({
+    databases: {
+      'db-1': { 'database-id': 'db-1', 'owner-id': 'u-1', 'next-seq-number': 2 },
+    },
+    userDatabases: {
+      'u-1::db-1': { 'user-id': 'u-1', 'database-id': 'db-1', 'read-only': false },
+    },
+    users: {
+      'app-1::alice': { 'user-id': 'u-1', username: 'alice', 'app-id': 'app-1' },
+    },
+    transactions: {
+      'db-1::1': { 'database-id': 'db-1', 'sequence-no': 1, command: 'Insert', key: 'k1', record: 'r1', 'creation-date': new Date().toISOString(), 'user-id': 'u-1' },
+    },
+  })
+  resetGlobals(mockDdbA)
+  process.env.USERBASE_DISABLE_PEER_DISCOVERY = '1'
+
+  const deliveredSeqsA = []
+  const sockA = {
+    readyState: WebSocket.OPEN,
+    send: (m) => {
+      const msg = JSON.parse(m)
+      if (msg.route === 'ApplyTransactions' && Array.isArray(msg.transactionLog)) {
+        for (let i = 0; i < msg.transactionLog.length; i++) {
+          deliveredSeqsA.push(msg.transactionLog[i].seqNo)
+        }
+      }
+    },
+    close: () => {},
+  }
+  const connA = connections.register('u-1', sockA, 'c-reg-a', 'adm-1', 'app-1', '2.8.0')
+  connections.openDatabase({ userId: 'u-1', connectionId: connA.id, databaseId: 'db-1', dbNameHash: 'h-1', dbKey: 'k1', isOwner: true, ownerId: 'u-1', attribution: false })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepStrictEqual(deliveredSeqsA, [1])
+
+  // Gate userPromise lookup inside putTransaction so seq 3 commits to DDB before calling connections.push(tx3)
+  let releaseUserQuery
+  const userQueryGate = new Promise(resolve => { releaseUserQuery = resolve })
+  mockDdbA.overrides.query = async (params) => {
+    if (params.TableName === setup.usersTableName) {
+      await userQueryGate
+    }
+    return undefined
+  }
+
+  // Start dbController.doCommand('Insert') for seq 3 (will increment next-seq-number to 3, put tx 3 in DDB, then pause at await userPromise)
+  const insert3Promise = dbController.doCommand({
+    command: 'Insert',
+    userId: 'u-1',
+    appId: 'app-1',
+    connectionId: connA.id,
+    databaseId: 'db-1',
+    itemKey: 'k3',
+    encryptedItem: 'r3',
+  })
+  // Wait until tx 3 is actually committed in DynamoDB (notification NOT sent yet!)
+  for (let i = 0; i < 50 && !mockDdbA.state.transactions['db-1::3']; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert(mockDdbA.state.transactions['db-1::3'], 'Expected seq 3 to be committed in DynamoDB before its notification')
+  assert.strictEqual(connections.getHighestKnownSeqNo('db-1'), 3)
+
+  // Now seq 2 notification arrives while seq 3 is already committed in DDB (notification still delayed)
+  const tx2A = { 'database-id': 'db-1', 'sequence-no': 2, command: 'Insert', key: 'k2', record: 'r2', 'creation-date': new Date().toISOString(), 'user-id': 'u-1' }
+  mockDdbA.state.transactions['db-1::2'] = tx2A
+  connections.push(tx2A)
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  // Client MUST already have received [1, 2, 3] BEFORE insert3Promise even finishes!
+  assert.deepStrictEqual(deliveredSeqsA, [1, 2, 3], 'Client must receive [1, 2, 3] even when seq 3 notification is delayed behind await userPromise')
+  assert.strictEqual(connA.databases['db-1'].lastSeqNo, 3)
+
+  // Clean up pending insert3Promise
+  releaseUserQuery()
+  const insert3Res = await insert3Promise
+  assert.strictEqual(insert3Res.status, 200)
+  assert.strictEqual(insert3Res.data.sequenceNo, 3)
+  assert.deepStrictEqual(deliveredSeqsA, [1, 2, 3], 'Delayed seq 3 notification must not duplicate seq 3')
+
+  // Scenario B: Multi-instance / peer mode (USERBASE_DISABLE_PEER_DISCOVERY unset).
+  // Remote peer committed seq 3 directly in DDB and its broadcastTransaction was dropped,
+  // so local highestKnownSeqNo does NOT know about seq 3. When seq 2 arrives, conn.push MUST run!
+  const mockDdbB = createMockDdb({
+    transactions: {
+      'db-2::1': { 'database-id': 'db-2', 'sequence-no': 1, command: 'Insert', key: 'k1', record: 'r1', 'creation-date': new Date().toISOString(), 'user-id': 'u-1' },
+    },
+  })
+  resetGlobals(mockDdbB) // USERBASE_DISABLE_PEER_DISCOVERY is unset!
+
+  const deliveredSeqsB = []
+  const sockB = {
+    readyState: WebSocket.OPEN,
+    send: (m) => {
+      const msg = JSON.parse(m)
+      if (msg.route === 'ApplyTransactions' && Array.isArray(msg.transactionLog)) {
+        for (let i = 0; i < msg.transactionLog.length; i++) {
+          deliveredSeqsB.push(msg.transactionLog[i].seqNo)
+        }
+      }
+    },
+    close: () => {},
+  }
+  const connB = connections.register('u-1', sockB, 'c-reg-b', 'adm-1', 'app-1', '2.8.0')
+  connections.openDatabase({ userId: 'u-1', connectionId: connB.id, databaseId: 'db-2', dbNameHash: 'h-2', dbKey: 'k2', isOwner: true, ownerId: 'u-1', attribution: false })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepStrictEqual(deliveredSeqsB, [1])
+
+  // Remote peer commits seq 3 directly in DDB with dropped notification (local server has never seen seq 3)
+  mockDdbB.state.transactions['db-2::3'] = { 'database-id': 'db-2', 'sequence-no': 3, command: 'Insert', key: 'k3', record: 'r3', 'creation-date': new Date().toISOString(), 'user-id': 'u-1' }
+  const tx2B = { 'database-id': 'db-2', 'sequence-no': 2, command: 'Insert', key: 'k2', record: 'r2', 'creation-date': new Date().toISOString(), 'user-id': 'u-1' }
+  mockDdbB.state.transactions['db-2::2'] = tx2B
+  connections.push(tx2B)
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  assert.deepStrictEqual(deliveredSeqsB, [1, 2, 3], 'When peer discovery is enabled, conn.push must never skip and must deliver remote peer seq 3')
+  assert.strictEqual(connB.databases['db-2'].lastSeqNo, 3)
 })
 
 // ============================================================================
@@ -1176,9 +1314,9 @@ test('Item 5: /ping is registered before expressLogger and high-frequency WS log
 })
 
 // ============================================================================
-// ITEM 6: Superseded S3 bundle cleanup & uploadBundleChunk without redundant DDB read
+// ITEM 6: Superseded S3 bundle cleanup & active-bundle overwrite protection
 // ============================================================================
-test('Item 6: uploadBundleChunk skips redundant findDatabaseByDatabaseId while keeping token & size checks', async () => {
+test('Item 6: uploadBundleChunk rejects late/stale chunk uploads for already-completed active bundles and invalidates token on completion', async () => {
   const mockDdb = createMockDdb({
     databases: { 'db-1': { 'database-id': 'db-1', 'owner-id': 'u-1', 'bundle-seq-no': 1 } },
   })
@@ -1186,9 +1324,10 @@ test('Item 6: uploadBundleChunk skips redundant findDatabaseByDatabaseId while k
   resetGlobals(mockDdb, mockS3)
 
   const sock = { readyState: WebSocket.OPEN, send: () => {}, close: () => {} }
-  connections.register('u-1', sock, 'c-chunk', 'adm-1', 'app-1', '2.8.0')
+  const conn = connections.register('u-1', sock, 'c-chunk', 'adm-1', 'app-1', '2.8.0')
   connections.cacheToken('u-1', 'db-12b-2')
 
+  // 1. Valid upload for bundleSeqNo 2 (> current 1) succeeds
   const stream = new PassThrough()
   stream.end(Buffer.from('chunk-bytes!'))
   stream.query = { userId: 'u-1', databaseId: 'db-1', bundleId: 'b-2', chunkNumber: '0', seqNo: '2' }
@@ -1198,12 +1337,42 @@ test('Item 6: uploadBundleChunk skips redundant findDatabaseByDatabaseId while k
 
   await dbController.uploadBundleChunk(stream, res)
   assert.strictEqual(statusCode, 200)
-  assert.strictEqual(mockDdb.calls.length, 0, 'uploadBundleChunk must issue 0 DynamoDB calls')
+  assert.strictEqual(mockS3.buckets['test-db-states-bucket']['db-1/2/b-2/0'].Body.toString(), 'chunk-bytes!')
 
-  // Without cached token -> rejected with 400
+  // 2. Complete bundle upload for seqNo 2 -> advances bundle-seq-no to 2 AND invalidates upload token immediately
+  const completeRes = await dbController.completeBundleUpload('u-1', conn.id, 'db-1', 2, 'b-2', '[]', 1, 'enc-key')
+  assert.strictEqual(completeRes.status, 200)
+  assert.strictEqual(mockDdb.state.databases['db-1']['bundle-seq-no'], 2)
+  assert.strictEqual(connections.isTokenCached('u-1', 'db-12b-2'), false, 'completeBundleUpload must immediately invalidate upload token')
+
+  // 3. Late chunk upload for completed bundle 2 -> rejected with 400 (token invalidated) and S3 NOT overwritten
+  const lateStream1 = new PassThrough()
+  lateStream1.end(Buffer.from('OVERWRITE-1!'))
+  lateStream1.query = { userId: 'u-1', databaseId: 'db-1', bundleId: 'b-2', chunkNumber: '0', seqNo: '2' }
+  lateStream1.headers = { 'content-length': '12' }
+  let lateStatus1
+  const lateRes1 = { status: (s) => { lateStatus1 = s; return lateRes1 }, send: () => lateRes1 }
+  await dbController.uploadBundleChunk(lateStream1, lateRes1)
+  assert.strictEqual(lateStatus1, 400)
+  assert.strictEqual(mockS3.buckets['test-db-states-bucket']['db-1/2/b-2/0'].Body.toString(), 'chunk-bytes!')
+
+  // 4. Even if a token is still cached (e.g. concurrent upload raced with another bundle completing at >= 2),
+  //    findDatabaseByDatabaseId + lastBundleSeqNo >= bundleSeqNo MUST reject and NEVER overwrite S3!
+  connections.cacheToken('u-1', 'db-12b-2')
+  const lateStream2 = new PassThrough()
+  lateStream2.end(Buffer.from('OVERWRITE-2!'))
+  lateStream2.query = { userId: 'u-1', databaseId: 'db-1', bundleId: 'b-2', chunkNumber: '0', seqNo: '2' }
+  lateStream2.headers = { 'content-length': '12' }
+  let lateStatus2
+  const lateRes2 = { status: (s) => { lateStatus2 = s; return lateRes2 }, send: () => lateRes2 }
+  await dbController.uploadBundleChunk(lateStream2, lateRes2)
+  assert.strictEqual(lateStatus2, 400, 'Stale chunk with bundleSeqNo <= currentBundleSeqNo must be rejected even if token is cached')
+  assert.strictEqual(mockS3.buckets['test-db-states-bucket']['db-1/2/b-2/0'].Body.toString(), 'chunk-bytes!', 'Active bundle chunk in S3 must NEVER be overwritten')
+
+  // 5. Without cached token -> rejected with 400
   const badStream = new PassThrough()
   badStream.end(Buffer.from('x'))
-  badStream.query = { userId: 'u-1', databaseId: 'db-1', bundleId: 'wrong-token', chunkNumber: '0', seqNo: '2' }
+  badStream.query = { userId: 'u-1', databaseId: 'db-1', bundleId: 'wrong-token', chunkNumber: '0', seqNo: '3' }
   badStream.headers = { 'content-length': '1' }
   let badStatus
   const badRes = { status: (s) => { badStatus = s; return badRes }, send: () => badRes }

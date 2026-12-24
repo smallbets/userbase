@@ -7,8 +7,15 @@ import logger from './logger'
 import { estimateSizeOfDdbItem, clientCanReadAndWriteBundleChunks } from './utils'
 import statusCodes from './statusCodes'
 import { getUserMetadataByUserId } from './user'
+import peers from './peers'
 
-const isSkipRedundantPushDisabled = () => process.env.USERBASE_DISABLE_SKIP_REDUNDANT_PUSH === '1'
+const MAX_HIGHEST_SEQ_NO_ENTRIES = 50000
+
+const canSkipRedundantPush = () => (
+  process.env.USERBASE_DISABLE_SKIP_REDUNDANT_PUSH !== '1' &&
+  process.env.USERBASE_DISABLE_PEER_DISCOVERY === '1' &&
+  (!peers.ipAddresses || peers.ipAddresses.length === 0)
+)
 
 const SECONDS_BEFORE_ROLLBACK_GAP_TRIGGERED = 30 * 1000
 const TRANSACTION_SIZE_BUNDLE_TRIGGER = 1024 * 50 // 50 KB
@@ -202,6 +209,10 @@ class Connection {
 
         if (transactionLogResponse.Items.length) {
           const lastSeqNoInBatch = transactionLogResponse.Items[transactionLogResponse.Items.length - 1]['sequence-no']
+
+          if (typeof lastSeqNoInBatch === 'number') {
+            Connections.recordHighestKnownSeqNo(databaseId, lastSeqNoInBatch)
+          }
 
           if (database.lastSeqNo < lastSeqNoInBatch) {
 
@@ -608,11 +619,33 @@ export default class Connections {
     return conn.databases[databaseId] && conn.databases[databaseId].shareTokenReadWritePermissions
   }
 
+  static recordHighestKnownSeqNo(dbId, seqNo) {
+    if (!dbId || typeof seqNo !== 'number' || !Number.isFinite(seqNo)) return
+    const map = Connections.highestKnownSeqNo
+    const prev = map.get(dbId)
+    if (prev !== undefined && prev >= seqNo) return
+    if (prev !== undefined) map.delete(dbId)
+    map.set(dbId, seqNo)
+    if (map.size > MAX_HIGHEST_SEQ_NO_ENTRIES) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey !== undefined) map.delete(oldestKey)
+    }
+  }
+
+  static getHighestKnownSeqNo(dbId) {
+    if (!dbId) return 0
+    return Connections.highestKnownSeqNo.get(dbId) || 0
+  }
+
   static push(transaction) {
     const dbId = transaction['database-id']
+    const txSeqNo = transaction['sequence-no']
+    Connections.recordHighestKnownSeqNo(dbId, txSeqNo)
+
     if (!Connections.sockets || !Connections.sockets[dbId]) return
 
-    const skipRedundantPushEnabled = !isSkipRedundantPushDisabled()
+    const skipRedundantPushEnabled = canSkipRedundantPush()
+    const highestKnownSeqNo = Connections.getHighestKnownSeqNo(dbId)
 
     for (const connectionId in Connections.sockets[dbId]) {
       const userId = Connections.sockets[dbId][connectionId]
@@ -622,7 +655,6 @@ export default class Connections {
         const database = conn.databases[dbId]
         if (!database) continue
 
-        const txSeqNo = transaction['sequence-no']
         const prevLastSeqNo = database.lastSeqNo
         const hadPendingGap = Boolean(database.hasPendingGap)
 
@@ -650,7 +682,16 @@ export default class Connections {
           sentContiguous = database.lastSeqNo === txSeqNo
         }
 
-        if (skipRedundantPushEnabled && sentContiguous && !hadPendingGap && !database.hasPendingGap) {
+        // Only skip requerying DDB when in single-instance mode (no remote peers),
+        // we sent the exact next contiguous transaction with no pending gap, AND
+        // no higher sequence number has been allocated/committed/observed for this DB.
+        if (
+          skipRedundantPushEnabled &&
+          sentContiguous &&
+          !hadPendingGap &&
+          !database.hasPendingGap &&
+          txSeqNo >= highestKnownSeqNo
+        ) {
           continue
         }
 
@@ -767,6 +808,14 @@ export default class Connections {
     return true
   }
 
+  static invalidateToken(userId, token) {
+    if (!Connections.sockets || !Connections.sockets[userId] || !Connections.sockets[userId].tokens) return
+    if (Connections.sockets[userId].tokens[token]) {
+      clearTimeout(Connections.sockets[userId].tokens[token])
+      delete Connections.sockets[userId].tokens[token]
+    }
+  }
+
   static cacheShareTokenReadWritePermissions(userId, validationMessage, shareTokenReadWritePermissions) {
     if (!Connections.sockets || !Connections.sockets[userId] || !Connections.sockets[userId].shareTokenValidationMessages) return
 
@@ -790,3 +839,5 @@ export default class Connections {
     return shareTokenReadWritePermissions
   }
 }
+
+Connections.highestKnownSeqNo = new Map()
