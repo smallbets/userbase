@@ -1,5 +1,13 @@
-# Multi-stage build for userbase-server on Node v12.22.12 (glibc/buster required for bcrypt)
-FROM node:12.22.12-buster AS builder
+# Multi-stage build for userbase-server on Node 20 (bookworm-slim)
+FROM node:20-bookworm-slim AS builder
+
+ENV NODE_OPTIONS=--openssl-legacy-provider
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 \
+      make \
+      g++ \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -7,9 +15,9 @@ WORKDIR /app
 COPY package.json package-lock.json .eslintrc.js ./
 RUN RUNNING_ENV=CI CYPRESS_INSTALL_BINARY=0 npm ci --no-audit --no-fund
 
-# Install userbase-server production dependencies
+# Install userbase-server production dependencies (including native better-sqlite3 & bcrypt)
 COPY src/userbase-server/package.json src/userbase-server/package-lock.json ./src/userbase-server/
-RUN cd src/userbase-server && npm ci --only=production --no-audit --no-fund
+RUN cd src/userbase-server && npm ci --omit=dev --no-audit --no-fund
 
 # Install admin-panel dependencies
 COPY src/userbase-server/admin-panel/package.json src/userbase-server/admin-panel/package-lock.json ./src/userbase-server/admin-panel/
@@ -17,7 +25,7 @@ RUN cd src/userbase-server/admin-panel && npm ci --no-audit --no-fund
 
 # Install wrapper dependencies (express, compression, cors)
 COPY deploy/singleserver/package.json ./deploy/singleserver/
-RUN cd deploy/singleserver && npm install --only=production --no-audit --no-fund
+RUN cd deploy/singleserver && npm install --omit=dev --no-audit --no-fund
 
 # Copy server and admin-panel sources, then transpile and build
 COPY src/userbase-server ./src/userbase-server
@@ -35,7 +43,7 @@ RUN npx babel src/userbase-server/ \
  && mkdir -p /app/npm_build/userbase-server/admin-panel/dist \
  && cp -R /app/src/userbase-server/admin-panel/dist/. /app/npm_build/userbase-server/admin-panel/dist/
 
-FROM node:12.22.12-buster-slim AS runtime
+FROM node:20-bookworm-slim AS runtime
 
 WORKDIR /app
 
@@ -46,6 +54,9 @@ ENV AWS_NODEJS_CONNECTION_REUSE_ENABLED=1
 COPY --from=builder /app/npm_build/userbase-server ./npm_build/userbase-server
 COPY --from=builder /app/src/userbase-server/node_modules ./npm_build/userbase-server/node_modules
 COPY --from=builder /app/deploy/singleserver ./deploy/singleserver
+
+# Verify native addons (better-sqlite3 and bcrypt) load and execute cleanly on Node 20
+RUN cd npm_build/userbase-server && node -e 'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.exec("SELECT 1"); db.close(); const bcrypt = require("bcrypt"); const hash = bcrypt.hashSync("test", 4); if (!bcrypt.compareSync("test", hash)) throw new Error("bcrypt verification failed"); console.log("Verified better-sqlite3 and bcrypt on Node", process.version);'
 
 EXPOSE 8080
 
