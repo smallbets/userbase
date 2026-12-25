@@ -1,9 +1,13 @@
 services:
   - type: web
     name: userbase-self-hosted
-    runtime: docker
-    dockerfilePath: ./deploy/self-hosted/Dockerfile
-    dockerContext: .
+    runtime: image
+    image:
+      url: ghcr.io/smallbets/userbase:latest
+    # Optional fallback: build from source instead of pulling the prebuilt GHCR image
+    # runtime: docker
+    # dockerfilePath: ./deploy/self-hosted/Dockerfile
+    # dockerContext: .
     plan: starter
     numInstances: 1
     healthCheckPath: /ping

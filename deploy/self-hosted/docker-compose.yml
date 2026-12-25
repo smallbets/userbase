@@ -1,8 +1,10 @@
 services:
   userbase:
-    build:
-      context: ../..
-      dockerfile: deploy/self-hosted/Dockerfile
+    image: ghcr.io/smallbets/userbase:latest
+    # Optional fallback: build locally from source instead of pulling the prebuilt image
+    # build:
+    #   context: ../..
+    #   dockerfile: deploy/self-hosted/Dockerfile
     restart: unless-stopped
     environment:
       PORT: "8080"
