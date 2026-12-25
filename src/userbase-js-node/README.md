@@ -35,4 +35,4 @@ If you have any questions, or if there's anything we can do to help you with you
 
 ## License
 
-This project is released under the [MIT License](https://github.com/smallbets/userbase/blob/master/LICENSE).
+This project is released under the [MIT License](https://github.com/dvassallo/userbase/blob/master/LICENSE).
