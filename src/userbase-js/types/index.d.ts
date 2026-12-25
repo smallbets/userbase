@@ -129,7 +129,7 @@ export type databaseNameXorIdXorShareToken = (
 export type priceIdXorPlanId = ({ priceId?: string, planId?: never } | { planId?: string, priceId?: never });
 
 export interface Userbase {
-  init(params: { appId: string, updateUserHandler?: UpdateUserHandler, sessionLength?: number, allowServerSideEncryption?: boolean }): Promise<Session>
+  init(params: { appId: string, updateUserHandler?: UpdateUserHandler, sessionLength?: number, allowServerSideEncryption?: boolean, endpoint?: string }): Promise<Session>
 
   signUp(params: { username: string, password: string, email?: string, profile?: UserProfile, rememberMe?: RememberMeOption, sessionLength?: number }): Promise<UserResult>
 

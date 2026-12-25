@@ -59,6 +59,27 @@ class UpdateUserHandlerMustBeFunction extends Error {
     this.status = statusCodes['Bad Request']
   }
 }
+
+class EndpointMustBeString extends Error {
+  constructor(...params) {
+    super(...params)
+
+    this.name = 'EndpointMustBeString'
+    this.message = 'Endpoint must be a string.'
+    this.status = statusCodes['Bad Request']
+  }
+}
+
+class EndpointCannotBeBlank extends Error {
+  constructor(...params) {
+    super(...params)
+
+    this.name = 'EndpointCannotBeBlank'
+    this.message = 'Endpoint cannot be blank.'
+    this.status = statusCodes['Bad Request']
+  }
+}
+
 export default {
   AppIdAlreadySet,
   AppIdMustBeString,
@@ -66,4 +87,6 @@ export default {
   AppIdCannotBeBlank,
   WebCryptoUnavailable,
   UpdateUserHandlerMustBeFunction,
+  EndpointMustBeString,
+  EndpointCannotBeBlank,
 }
