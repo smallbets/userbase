@@ -58,24 +58,27 @@ RUN npm ci --omit=dev --no-audit --no-fund \
   && node -e 'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.exec("SELECT 1"); db.close(); const bcrypt = require("bcrypt"); const hash = bcrypt.hashSync("test", 4); if (!bcrypt.compareSync("test", hash)) throw new Error("bcrypt verification failed"); console.log("Verified native addons on", process.platform, process.arch);'
 
 # =============================================================================
-# Stage 3: Minimal non-root runtime image
+# Stage 3: Minimal runtime image (drops privileges to UID 1001 via entrypoint)
 # =============================================================================
 FROM node:20-bookworm-slim AS runtime
 
-LABEL org.opencontainers.image.source="https://github.com/smallbets/userbase" \
+LABEL org.opencontainers.image.source="https://github.com/dvassallo/userbase" \
       org.opencontainers.image.description="Self-hosted Userbase server (Docker + SQLite)" \
       org.opencontainers.image.licenses="MIT"
 
 RUN groupadd --system --gid 1001 userbase \
   && useradd --system --uid 1001 --gid userbase --home /app --shell /usr/sbin/nologin userbase \
   && mkdir -p /app /data \
-  && chown -R userbase:userbase /app /data
+  && chown -R userbase:userbase /app /data \
+  && command -v setpriv >/dev/null
 
 WORKDIR /app/userbase-server
 
 COPY --from=js-builder --chown=userbase:userbase /dist/userbase-server /app/userbase-server
 COPY --from=server-deps --chown=userbase:userbase /deps/node_modules /app/userbase-server/node_modules
 COPY --from=js-builder --chown=userbase:userbase /dist/userbase-js /app/userbase-js
+COPY deploy/self-hosted/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 ENV NODE_ENV=production \
     PORT=8080 \
@@ -84,12 +87,10 @@ ENV NODE_ENV=production \
     USERBASE_SQLITE_PATH=/data/userbase.db \
     USERBASE_DISABLE_PEER_DISCOVERY=1
 
-VOLUME ["/data"]
 EXPOSE 8080
-
-USER userbase
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "require('http').get('http://127.0.0.1:' + (process.env.PORT || 8080) + '/ping', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "standalone.js"]
