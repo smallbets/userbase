@@ -1,0 +1,3 @@
+{$USERBASE_DOMAIN:localhost} {
+  reverse_proxy userbase:8080
+}

@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { VERSION, STRIPE } from '../../config'
+import { VERSION, getStripe } from '../../config'
 
 const TEN_SECONDS_MS = 10 * 1000
 
@@ -186,7 +186,10 @@ const subscribeToSaas = async () => {
     })
     const sessionId = paymentSessionResponse.data
 
-    const result = await STRIPE.redirectToCheckout({ sessionId })
+    const stripeClient = getStripe()
+    if (!stripeClient) throw new Error('Stripe is unavailable.')
+
+    const result = await stripeClient.redirectToCheckout({ sessionId })
     if (result.error) throw result.error
 
   } catch (e) {
@@ -203,7 +206,10 @@ const updateSaasPaymentMethod = async () => {
     })
     const sessionId = updatePaymenSessionResponse.data
 
-    const result = await STRIPE.redirectToCheckout({ sessionId })
+    const stripeClient = getStripe()
+    if (!stripeClient) throw new Error('Stripe is unavailable.')
+
+    const result = await stripeClient.redirectToCheckout({ sessionId })
     if (result.error) throw result.error
 
   } catch (e) {
@@ -370,7 +376,115 @@ const disconnectStripeAccount = async () => {
   }
 }
 
+const getServerConfig = async () => {
+  try {
+    const res = await axios({
+      method: 'GET',
+      url: `/${VERSION}/admin/config`,
+      timeout: TEN_SECONDS_MS
+    })
+    return res.data
+  } catch {
+    return {
+      selfHosted: false,
+      storageBackend: 'aws',
+      allowAdminSignup: true,
+      exportEnabled: false,
+      backupEnabled: false,
+      stripeEnabled: true,
+      emailConfigured: true,
+    }
+  }
+}
+
+const triggerBrowserDownload = (blobData, filename) => {
+  const blob = new Blob([blobData], { type: 'application/gzip' })
+  const url = window.URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.setAttribute('download', filename)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  window.URL.revokeObjectURL(url)
+}
+
+const extractFilenameFromDisposition = (disposition, fallback) => {
+  if (!disposition) return fallback
+  const match = /filename="([^"]+)"/.exec(disposition)
+  return match ? match[1] : fallback
+}
+
+const downloadBackup = async () => {
+  try {
+    const res = await axios({
+      method: 'GET',
+      url: `/${VERSION}/admin/backup`,
+      responseType: 'blob',
+      timeout: 5 * 60 * 1000
+    })
+    const filename = extractFilenameFromDisposition(
+      res.headers && res.headers['content-disposition'],
+      'userbase-backup.db.gz'
+    )
+    triggerBrowserDownload(res.data, filename)
+  } catch (e) {
+    errorHandler(e)
+  }
+}
+
+const freezeWrites = async () => {
+  try {
+    const res = await axios({
+      method: 'POST',
+      url: `/${VERSION}/admin/freeze-writes`,
+      timeout: TEN_SECONDS_MS
+    })
+    return res.data
+  } catch (e) {
+    errorHandler(e)
+  }
+}
+
+const unfreezeWrites = async () => {
+  try {
+    const res = await axios({
+      method: 'POST',
+      url: `/${VERSION}/admin/unfreeze-writes`,
+      timeout: TEN_SECONDS_MS
+    })
+    return res.data
+  } catch (e) {
+    errorHandler(e)
+  }
+}
+
+const exportSelfHosted = async ({ freeze = false } = {}) => {
+  try {
+    const res = await axios({
+      method: 'POST',
+      url: `/${VERSION}/admin/export-self-hosted`,
+      data: { freeze },
+      responseType: 'blob',
+      timeout: 15 * 60 * 1000
+    })
+    const filename = extractFilenameFromDisposition(
+      res.headers && res.headers['content-disposition'],
+      'userbase-export.db.gz'
+    )
+    triggerBrowserDownload(res.data, filename)
+    return {
+      sha256: res.headers && res.headers['x-userbase-export-sha256'],
+      counts: res.headers && res.headers['x-userbase-export-counts'],
+    }
+  } catch (e) {
+    errorHandler(e)
+  }
+}
+
 const saasSubscriptionActive = (admin) => {
+  if (!admin) return false
+  if (admin.selfHosted) return true
   const { paymentStatus, cancelSaasSubscriptionAt, altPaymentStatus } = admin
   return (paymentStatus === 'active' && !cancelSaasSubscriptionAt) ||
     altPaymentStatus === 'active'
@@ -400,5 +514,10 @@ export default {
   deleteAccessToken,
   completeStripeConnection,
   disconnectStripeAccount,
+  getServerConfig,
+  downloadBackup,
+  freezeWrites,
+  unfreezeWrites,
+  exportSelfHosted,
   saasSubscriptionActive,
 }

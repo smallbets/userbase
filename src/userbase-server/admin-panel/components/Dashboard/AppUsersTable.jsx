@@ -1010,6 +1010,7 @@ export default class AppUsersTable extends Component {
               : <div className='error'>{error}</div>
           )}
 
+          {(!this.props.serverConfig || !this.props.serverConfig.selfHosted || this.props.serverConfig.stripeEnabled) && <div>
           <hr className='border border-t-0 border-gray-400 mt-8 mb-6' />
 
           <div className='flex-0 text-lg sm:text-xl text-left mb-1'>Payments Portal</div>
@@ -1189,6 +1190,7 @@ export default class AppUsersTable extends Component {
                 : <div className='error'>{errorPaymentsPortal}</div>
             )}
           </div>
+          </div>}
 
           <hr className='border border-t-0 border-gray-400 mt-8 mb-6' />
 
@@ -1335,4 +1337,5 @@ export default class AppUsersTable extends Component {
 AppUsersTable.propTypes = {
   appName: string,
   admin: object,
+  serverConfig: object,
 }

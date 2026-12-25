@@ -3,12 +3,22 @@ import logger from './logger'
 import { getMsUntil1AmPst } from './utils'
 import purge from './purge'
 import meter from './meter'
+import selfHostedConfig from './selfHostedConfig'
+import sqlite from './sqlite'
 
 const MS_IN_AN_HOUR = 60 * 60 * 1000
 
 const runNightly = async (nightlyId) => {
   await purge(nightlyId)
   await meter(nightlyId)
+
+  if (selfHostedConfig.isSqliteBackend()) {
+    try {
+      sqlite.runMaintenance()
+    } catch (e) {
+      logger.child({ nightlyId, err: e }).warn('SQLite nightly maintenance failed')
+    }
+  }
 
   scheduleNightly()
 }

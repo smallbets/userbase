@@ -5,6 +5,9 @@ import crypto from './crypto'
 import peers from './peers'
 import nightly from './nightly'
 import connection from './connection'
+import selfHostedConfig from './selfHostedConfig'
+import emailService from './email'
+import sqlite from './sqlite'
 
 let awsAccountId
 let initialized = false
@@ -89,10 +92,18 @@ const _getBucketName = function (bucketNamePrefix) {
 }
 
 const getDbStatesBucketName = function () {
+  if (selfHostedConfig.isSqliteBackend()) {
+    if (!initialized) throw new Error('Setup not initialized')
+    return 'database-states'
+  }
   return _getBucketName(dbStatesBucketNamePrefix)
 }
 
 const getFilesBucketName = function () {
+  if (selfHostedConfig.isSqliteBackend()) {
+    if (!initialized) throw new Error('Setup not initialized')
+    return 'files'
+  }
   return _getBucketName(filesBucketNamePrefix)
 }
 
@@ -112,6 +123,17 @@ let ses
 exports.sendEmail = sendEmail
 
 exports.init = async function (userbaseConfig) {
+  if (selfHostedConfig.isSqliteBackend()) {
+    emailDomain = userbaseConfig && userbaseConfig.emailDomain
+    await sqlite.init()
+    s3 = sqlite.getS3Client()
+    initialized = true
+    await setupSM()
+    if (!peers.ipAddresses) peers.ipAddresses = []
+    nightly()
+    return
+  }
+
   // look for AWS credentials under the 'encrypted' profile
   const profile = 'encrypted'
 
@@ -526,6 +548,10 @@ async function createBucket(s3, params) {
 }
 
 function getSecretsS3Config() {
+  if (selfHostedConfig.isSqliteBackend()) {
+    return { bucket: 'secrets', key: 'secrets.json' }
+  }
+
   const rawBucket = process.env.USERBASE_SECRETS_S3_BUCKET
   const rawKey = process.env.USERBASE_SECRETS_S3_KEY
   const hasBucket = rawBucket !== undefined && rawBucket !== ''
@@ -707,6 +733,10 @@ async function setupSes() {
 }
 
 async function sendEmail(to, subject, body) {
+  if (selfHostedConfig.isSelfHosted() || selfHostedConfig.isSqliteBackend()) {
+    await emailService.sendSelfHostedEmail(to, subject, body, emailDomain)
+    return
+  }
 
   if (!emailDomain) {
     throw new Error('Email domain not set')

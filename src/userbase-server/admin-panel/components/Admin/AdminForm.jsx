@@ -1,5 +1,5 @@
 import React, { Component } from 'react'
-import { string, func, bool } from 'prop-types'
+import { string, func, bool, object } from 'prop-types'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faCheck } from '@fortawesome/free-solid-svg-icons'
 import adminLogic from './logic'
@@ -106,7 +106,8 @@ export default class AdminForm extends Component {
 
   render() {
     const { email, password, fullName, receiveEmailUpdates, error, loading } = this.state
-    const { formType } = this.props
+    const { formType, serverConfig } = this.props
+    const allowAdminSignup = !serverConfig || serverConfig.allowAdminSignup !== false
 
     const disabled = !email || !password || (formType === 'Create Admin' && (!fullName))
 
@@ -232,7 +233,7 @@ export default class AdminForm extends Component {
 
           </div>
 
-          {formType === 'Sign In' && <div>
+          {formType === 'Sign In' && allowAdminSignup && <div>
             <hr className='border border-t-0 border-gray-400 mt-4 mb-4' />
             <div className="font-normal mb-4 text-xs sm:text-sm">Or, <a href='#create-admin'>create a new account</a>.</div>
           </div>}
@@ -253,6 +254,7 @@ AdminForm.propTypes = {
   formType: string,
   placeholderEmail: string,
   handleUpdateAccount: func,
+  serverConfig: object,
   upgrade: bool,
   enablePayments: bool,
   enableStoragePlan100Gb: bool,

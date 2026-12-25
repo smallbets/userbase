@@ -11,6 +11,18 @@ const STRIPE_TEST_PUBLISHABLE_KEY = 'pk_test_rYANrLdNfdJXJ2d808wW4pqY'
 let userbaseAppId = null
 let userbaseUpdateUserHandler = null
 let userbaseAllowServerSideEncryptionMode = false
+let userbaseEndpoint = null
+
+const normalizeEndpoint = (endpoint) => {
+  let normalized = endpoint.trim().replace(/\/+$/, '')
+  if (/\/v1\/api$/i.test(normalized)) {
+    normalized = normalized.slice(0, -4)
+  }
+  if (!/\/v1$/i.test(normalized)) {
+    normalized = normalized + VERSION
+  }
+  return normalized
+}
 
 const getAppId = () => {
   if (!userbaseAppId) throw new errors.AppIdNotSet
@@ -20,14 +32,15 @@ const getAppId = () => {
 const getUpdateUserHandler = () => userbaseUpdateUserHandler
 
 const getEndpoint = () => {
-  return window._userbaseEndpoint || DEFAULT_ENDPOINT
+  return userbaseEndpoint || window._userbaseEndpoint || DEFAULT_ENDPOINT
 }
 
-const configure = ({ appId, updateUserHandler, allowServerSideEncryption }) => {
+const configure = ({ appId, updateUserHandler, allowServerSideEncryption, endpoint }) => {
   if (userbaseAppId && userbaseAppId !== appId) throw new errors.AppIdAlreadySet(userbaseAppId)
   userbaseAppId = appId
   userbaseUpdateUserHandler = updateUserHandler
   userbaseAllowServerSideEncryptionMode = allowServerSideEncryption
+  if (endpoint !== undefined) userbaseEndpoint = normalizeEndpoint(endpoint)
 }
 
 const getStripePublishableKey = (isProduction) => {

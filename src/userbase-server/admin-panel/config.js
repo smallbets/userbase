@@ -8,7 +8,15 @@ const stripePk = isProd
   ? 'pk_live_jI6lbsAIQlu2u4uTkDXFrSEW'
   : 'pk_test_rYANrLdNfdJXJ2d808wW4pqY'
 
-export const STRIPE = window.Stripe(stripePk)
+let stripeInstance = null
+export const getStripe = () => {
+  if (stripeInstance) return stripeInstance
+  if (typeof window !== 'undefined' && typeof window.Stripe === 'function') {
+    stripeInstance = window.Stripe(stripePk)
+    return stripeInstance
+  }
+  return null
+}
 
 export const STRIPE_CLIENT_ID = isProd
   ? 'ca_GqwvhgXHQNhdWgsy23PiMO3v3TIDQrGr'

@@ -6,16 +6,22 @@
     "@babel/runtime": "^7.6.2",
     "aws-sdk": "^2.467.0",
     "babel-polyfill": "^6.26.0",
-    "bcrypt": "^5.0.0",
+    "bcrypt": "^5.1.1",
     "body-parser": "^1.19.0",
     "cookie-parser": "^1.4.4",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
     "express-pino-logger": "^4.0.0",
+    "nodemailer": "^6.9.16",
     "pino": "^5.13.0",
     "request": "^2.88.0",
     "request-promise-native": "^1.0.8",
     "stripe": "^8.54.0",
     "uuid": "^3.3.2",
     "ws": "^7.1.1"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.8.1"
   },
   "deprecated": false,
   "description": "Userbase server built for Express",
