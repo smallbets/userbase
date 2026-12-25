@@ -3,7 +3,7 @@ services:
     name: userbase-self-hosted
     runtime: image
     image:
-      url: ghcr.io/smallbets/userbase:latest
+      url: ghcr.io/dvassallo/userbase:latest
     # Optional fallback: build from source instead of pulling the prebuilt GHCR image
     # runtime: docker
     # dockerfilePath: ./deploy/self-hosted/Dockerfile

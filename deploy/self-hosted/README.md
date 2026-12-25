@@ -1,6 +1,6 @@
 # Self-Hosting Userbase (Docker + SQLite)
 
-Run a complete, AWS-free Userbase server in a single multi-arch (`linux/amd64` & `linux/arm64`) Docker container (`ghcr.io/smallbets/userbase:latest`) backed by an indexed local SQLite database (`/data/userbase.db` in WAL mode).
+Run a complete, AWS-free Userbase server in a single multi-arch (`linux/amd64` & `linux/arm64`) Docker container (`ghcr.io/dvassallo/userbase:latest`) backed by an indexed local SQLite database (`/data/userbase.db` in WAL mode).
 
 > **Paid Hosted Userbase Customers — Free White-Glove Migration:**
 > If you are a paid hosted Userbase customer, you do **not** have to handle the migration yourself. [Contact the Userbase team](https://userbase.com/contact/) (or email `support@userbase.com`) to request a **free white-glove migration** — we will export your data, help stand up your self-hosted instance, and handle the cutover for you.
@@ -26,9 +26,9 @@ npx babel-node --presets @babel/preset-env src/userbase-server/scripts/export-te
 Pass `--cache-dir` so a second final-cutover export reuses already-downloaded immutable S3 bundles and files.
 </details>
 
-### Step 2: Boot `ghcr.io/smallbets/userbase:latest` with a persistent volume and load your `.db.gz`
+### Step 2: Boot `ghcr.io/dvassallo/userbase:latest` with a persistent volume and load your `.db.gz`
 
-Deploy `ghcr.io/smallbets/userbase:latest` on any host with a persistent volume mounted at `/data` (see [Platform Deploy Recipes](#platform-deploy-recipes) below for Docker Compose / VPS, Fly.io, Railway, and Render), and load your export in either of two ways:
+Deploy `ghcr.io/dvassallo/userbase:latest` on any host with a persistent volume mounted at `/data` (see [Platform Deploy Recipes](#platform-deploy-recipes) below for Docker Compose / VPS, Fly.io, Railway, and Render), and load your export in either of two ways:
 
 - **Option A — Automatic first-boot import (`USERBASE_IMPORT_URL`):** Upload your `userbase.db.gz` to a short-lived pre-signed URL (e.g., S3, R2, or a temporary private host) and set:
 
@@ -85,7 +85,7 @@ docker compose up -d
 
 ### Optional Fallback: Building the Image Locally from Source
 
-If you prefer to build the Docker image yourself instead of pulling `ghcr.io/smallbets/userbase:latest`, run from the repository root:
+If you prefer to build the Docker image yourself instead of pulling `ghcr.io/dvassallo/userbase:latest`, run from the repository root:
 
 ```bash
 docker build -f deploy/self-hosted/Dockerfile -t userbase-self-hosted .
@@ -98,7 +98,7 @@ Or uncomment the `build:` section in `deploy/self-hosted/docker-compose.yml` and
 - **Fresh install:** When no admin exists yet in `/data/userbase.db`, the Admin Panel allows creating the first admin account. Once the first admin is created, public `POST /v1/admin/create-admin` is automatically locked down (`403 Forbidden`) so nobody else can register on your server.
   - You can also bootstrap the initial admin non-interactively via `USERBASE_ADMIN_EMAIL` and `USERBASE_ADMIN_PASSWORD`, or via CLI:
     ```bash
-    docker compose exec userbase node scripts/create-admin.js \
+    docker compose exec -u userbase userbase node scripts/create-admin.js \
       --email you@example.com --password 'strong-password' --full-name 'Your Name'
     ```
   - To explicitly allow additional admin signups temporarily, set `USERBASE_ALLOW_ADMIN_SIGNUP=1`.
@@ -106,14 +106,14 @@ Or uncomment the `build:` section in `deploy/self-hosted/docker-compose.yml` and
 
 ## Platform Deploy Recipes
 
-All recipes below default to the prebuilt multi-arch image `ghcr.io/smallbets/userbase:latest` (with local `docker build` available as an optional fallback).
+All recipes below default to the prebuilt multi-arch image `ghcr.io/dvassallo/userbase:latest` (with local `docker build` available as an optional fallback).
 
 | Platform | Default Image / Config | Notes |
 | --- | --- | --- |
-| **Docker Compose / VPS (Hetzner, DigitalOcean, etc.)** | `docker-compose.yml` + `Caddyfile` (`ghcr.io/smallbets/userbase:latest`) | Auto-TLS via Caddy, persistent named volume `userbase_data:/data`. Run `USERBASE_DOMAIN=userbase.yourdomain.com docker compose up -d`. |
-| **Fly.io** | `fly.toml` (`ghcr.io/smallbets/userbase:latest`) | Create volume first: `fly volumes create userbase_data --size 10 --region iad`, then `fly deploy -c deploy/self-hosted/fly.toml`. |
-| **Railway** | Docker Image service: `ghcr.io/smallbets/userbase:latest` | In Railway, choose **New -> Docker Image -> `ghcr.io/smallbets/userbase:latest`**, attach a Volume mounted at `/data`, keep 1 replica, and set healthcheck path `/ping`. (`railway.json` is included if deploying from a forked repo / building from source.) |
-| **Render** | `render.yaml` (`ghcr.io/smallbets/userbase:latest`) | Single web service (`runtime: image`) with a persistent disk mounted at `/data` (must be single-instance). |
+| **Docker Compose / VPS (Hetzner, DigitalOcean, etc.)** | `docker-compose.yml` + `Caddyfile` (`ghcr.io/dvassallo/userbase:latest`) | Auto-TLS via Caddy, persistent named volume `userbase_data:/data`. Run `USERBASE_DOMAIN=userbase.yourdomain.com docker compose up -d`. |
+| **Fly.io** | `fly.toml` (`ghcr.io/dvassallo/userbase:latest`) | Create volume first: `fly volumes create userbase_data --size 10 --region iad`, then `fly deploy -c deploy/self-hosted/fly.toml`. |
+| **Railway** | Docker Image service: `ghcr.io/dvassallo/userbase:latest` | In Railway, choose **New -> Docker Image -> `ghcr.io/dvassallo/userbase:latest`**, attach a Volume mounted at `/data`, keep 1 replica, and set healthcheck path `/ping`. (`railway.json` is included if deploying from a forked repo / building from source.) |
+| **Render** | `render.yaml` (`ghcr.io/dvassallo/userbase:latest`) | Single web service (`runtime: image`) with a persistent disk mounted at `/data` (must be single-instance). |
 
 > **Important (Single-Instance & Persistent Volume):** SQLite requires a single writer instance and a persistent volume mounted at `/data`. On startup, Userbase checks `/proc/mounts` and **refuses to boot** if `/data` is on the container's ephemeral root filesystem (set `USERBASE_ALLOW_EPHEMERAL_DATA=1` only for local dev or CI tests).
 

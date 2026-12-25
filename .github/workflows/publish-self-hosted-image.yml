@@ -47,7 +47,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/smallbets/userbase
+          images: ghcr.io/dvassallo/userbase
           flavor: |
             latest=false
           tags: |
@@ -57,7 +57,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
           labels: |
-            org.opencontainers.image.source=https://github.com/smallbets/userbase
+            org.opencontainers.image.source=https://github.com/dvassallo/userbase
             org.opencontainers.image.description=Self-hosted Userbase server (Docker + SQLite)
             org.opencontainers.image.licenses=MIT
 

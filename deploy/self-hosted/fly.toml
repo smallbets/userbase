@@ -10,7 +10,7 @@ app = "userbase-self-hosted"
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/smallbets/userbase:latest"
+  image = "ghcr.io/dvassallo/userbase:latest"
   # Optional fallback: build locally from source instead of pulling GHCR
   # dockerfile = "deploy/self-hosted/Dockerfile"
 

@@ -37,7 +37,7 @@ Check out the [FAQ](https://userbase.com/docs/faq/) for more details.
 The easiest way to start using Userbase is to follow our [Quickstart](https://userbase.com/docs/) guide. If you have any questions, or if there's anything we can do to help you with your web app, please [get in touch](https://userbase.com/contact/). Thank you!
 
 ## Self-Hosting & Migration
-You can run Userbase yourself in a single AWS-free Docker container (`ghcr.io/smallbets/userbase:latest`) backed by SQLite, or migrate an existing hosted Userbase account in 3 steps. Paid hosted Userbase customers can also request a free white-glove migration from our team. See the [Self-Hosting & Migration Guide](deploy/self-hosted/README.md) for Docker Compose, VPS, Fly.io, Railway, and Render recipes.
+You can run Userbase yourself in a single AWS-free Docker container (`ghcr.io/dvassallo/userbase:latest`) backed by SQLite, or migrate an existing hosted Userbase account in 3 steps. Paid hosted Userbase customers can also request a free white-glove migration from our team. See the [Self-Hosting & Migration Guide](deploy/self-hosted/README.md) for Docker Compose, VPS, Fly.io, Railway, and Render recipes.
 
 ## Development
 

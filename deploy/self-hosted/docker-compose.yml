@@ -1,6 +1,6 @@
 services:
   userbase:
-    image: ghcr.io/smallbets/userbase:latest
+    image: ghcr.io/dvassallo/userbase:latest
     # Optional fallback: build locally from source instead of pulling the prebuilt image
     # build:
     #   context: ../..
