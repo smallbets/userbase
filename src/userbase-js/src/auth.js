@@ -535,6 +535,11 @@ const init = async (params) => {
       throw new errors.AllowServerSideEncryptionMustBeBoolean
     }
 
+    if (objectHasOwnProperty(params, 'endpoint') && params.endpoint !== undefined) {
+      if (typeof params.endpoint !== 'string') throw new errors.EndpointMustBeString
+      if (params.endpoint.trim().length === 0) throw new errors.EndpointCannotBeBlank
+    }
+
     config.configure(params)
 
     const session = await signInWithSession(params.appId, _calculateSessionLengthMs(params.sessionLength))
@@ -555,6 +560,8 @@ const init = async (params) => {
       case 'SessionLengthTooShort':
       case 'SessionLengthTooLong':
       case 'AllowServerSideEncryptionMustBeBoolean':
+      case 'EndpointMustBeString':
+      case 'EndpointCannotBeBlank':
       case 'UserAlreadySignedIn':
       case 'ServiceUnavailable':
         throw e

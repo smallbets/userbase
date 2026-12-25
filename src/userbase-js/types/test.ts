@@ -34,6 +34,12 @@ init({ appId: 'tid' })
 // $ExpectType Promise<Session>
 init({ appId: 'tid', updateUserHandler: ({ user }) => { } })
 
+// $ExpectType Promise<Session>
+init({ appId: 'tid', endpoint: 'https://userbase.example.com' })
+
+// $ExpectError
+init({ appId: 'tid', endpoint: 123 })
+
 // $ExpectError
 init({})
 
